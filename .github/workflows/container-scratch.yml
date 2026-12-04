@@ -40,7 +40,7 @@ jobs:
           push: true
           tags: |
             ${{ steps.image.outputs.name }}:min
-            ${{ steps.image.outputs.name }}:10000
+            ${{ steps.image.outputs.name }}:8080
           build-args: |
             VERSION=${{ github.sha }}
           cache-from: type=gha,scope=scratch

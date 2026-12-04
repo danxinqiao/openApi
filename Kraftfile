@@ -1,0 +1,13 @@
+spec: v0.7
+
+targets:
+  - kraftcloud/x86_64
+
+rootfs:
+  source:
+    type: dockerfile
+    path: .
+    dockerfile: ./Dockerfile.scratch
+  format: erofs
+
+cmd: ["/opencode2api", "-config", "/data/config.json"]

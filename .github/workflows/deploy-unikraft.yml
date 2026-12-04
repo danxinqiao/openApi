@@ -1,0 +1,49 @@
+name: Build and push to Unikraft Cloud
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unikraft-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build rootfs and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UKC_TOKEN: ${{ secrets.UKC_TOKEN }}
+      UKC_ORG: ${{ vars.UKC_ORG }}
+      UKC_METRO: ${{ vars.UKC_METRO || 'fra' }}
+      UNIKRAFT_PROFILE_ENV: "true"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Check Unikraft configuration
+        id: config
+        run: |
+          if [ -z "$UKC_TOKEN" ] || [ -z "$UKC_ORG" ]; then
+            echo "::warning::Set the UKC_TOKEN repository secret and the UKC_ORG repository variable to enable Unikraft pushes."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Unikraft CLI
+        if: steps.config.outputs.configured == 'true'
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://unikraft.com/cli/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build and push image
+        if: steps.config.outputs.configured == 'true'
+        run: |
+          unikraft build . --arch x86_64 \
+            --output "${UKC_ORG}/opencode2api:${GITHUB_SHA::7}"

@@ -17,7 +17,7 @@ services:
       GOMAXPROCS: "1"
       GOMEMLIMIT: "300MiB"
     ports:
-      - "10000:10000"
+      - "8080:8080"
     tmpfs:
       - /tmp
     logging:

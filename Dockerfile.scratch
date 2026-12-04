@@ -43,7 +43,9 @@ ENV GOMAXPROCS=1 \
     GOMEMLIMIT=300MiB
 
 USER 65532:65532
-EXPOSE 10000
+EXPOSE 8080
 LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
 
-ENTRYPOINT ["/opencode2api", "-config", "/data/config.json"]
+# Unikraft Cloud starts the image's CMD and ignores ENTRYPOINT. Docker runs the
+# same command, so a single CMD keeps both runtimes working.
+CMD ["/opencode2api", "-config", "/data/config.json"]
