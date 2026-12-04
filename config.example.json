@@ -1,5 +1,6 @@
 {
-  "listen": "127.0.0.1:8080",
+  // Single-port deployment: the API and WebUI share this address.
+  "listen": "0.0.0.0:10000",
   "server_keys": ["change-this-local-key"],
   "zen_keys": [],
   "go_keys": [],
@@ -56,7 +57,7 @@
   },
   "webui": {
     "enabled": true,
-    "listen": "0.0.0.0:8081",
+    "listen": "0.0.0.0:10000",
     "username": "admin",
     "password": "change-this-admin-password",
     "session_ttl_minutes": 720

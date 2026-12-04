@@ -1,0 +1,27 @@
+# Minimal single-port deployment for a small VPS.
+# The image already contains /data/config.json, so no volume is mounted.
+# Build it on GitHub and pull it here:
+#   docker compose -f compose.min.yaml pull
+#   docker compose -f compose.min.yaml up -d
+#
+# Do not add `read_only: true`: the gateway writes its config backup and model
+# caches under /data, and without a volume those writes must reach the image's
+# writable layer.
+services:
+  opencode2api:
+    image: ghcr.io/danxinqiao/opencode2api-xq:min
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GOMAXPROCS: "1"
+      GOMEMLIMIT: "300MiB"
+    ports:
+      - "10000:10000"
+    tmpfs:
+      - /tmp
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "2"

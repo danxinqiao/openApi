@@ -7,7 +7,10 @@
 !go.sum
 !webui/
 !webui/**
+!deploy/
+!deploy/runtime-config.json
 !config.example.json
 !docker-entrypoint.sh
 !Dockerfile
+!Dockerfile.scratch
 !LICENSE

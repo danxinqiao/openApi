@@ -1,7 +1,7 @@
 services:
   opencode2api:
-    image: ghcr.io/jasonxu114514/opencode2api:${OPENCODE2API_VERSION:-latest}
-    pull_policy: always
+    build: .
+    image: opencode2api-xq:10000
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -9,13 +9,12 @@ services:
     environment:
       CONFIG_PATH: /var/lib/opencode2api/config.json
       CONFIG_SEED_PATH: /run/config/opencode2api.json
-      # Empty defers to the listen addresses in config.json. Export
-      # OPENCODE2API_LISTEN / OPENCODE2API_WEBUI_LISTEN to override them.
-      LISTEN_ADDRESS: ${OPENCODE2API_LISTEN:-}
-      WEBUI_LISTEN_ADDRESS: ${OPENCODE2API_WEBUI_LISTEN:-}
+      # This fork serves the API and WebUI on 10000. Override only if the
+      # platform publishes a different port.
+      LISTEN_ADDRESS: ${OPENCODE2API_LISTEN:-0.0.0.0:10000}
+      WEBUI_LISTEN_ADDRESS: ${OPENCODE2API_WEBUI_LISTEN:-0.0.0.0:10000}
     ports:
-      - "${OPENCODE2API_PORT:-8080}:8080"
-      - "${OPENCODE2API_WEBUI_PORT:-8081}:8081"
+      - "${OPENCODE2API_PORT:-10000}:10000"
     configs:
       - source: opencode2api_config
         target: /run/config/opencode2api.json

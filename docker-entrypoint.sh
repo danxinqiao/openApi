@@ -6,8 +6,8 @@ config_path=${CONFIG_PATH:-$state_dir/config.json}
 config_seed_path=${CONFIG_SEED_PATH:-}
 # Empty means "defer to config.json". Only an explicitly provided value becomes
 # a command-line override, so the file stays authoritative as documented.
-listen_address=${LISTEN_ADDRESS:-}
-webui_listen_address=${WEBUI_LISTEN_ADDRESS:-}
+listen_address=${LISTEN_ADDRESS:-0.0.0.0:10000}
+webui_listen_address=${WEBUI_LISTEN_ADDRESS:-0.0.0.0:10000}
 
 if [ "$(id -u)" = "0" ]; then
     mkdir -p "$state_dir"
@@ -24,8 +24,12 @@ fi
 # while seeding; any other address is left exactly as the operator wrote it.
 seed_container_listen() {
     if grep -q '"listen"[[:space:]]*:[[:space:]]*"127.0.0.1:8080"' "$1"; then
-        sed -i 's|"listen"[[:space:]]*:[[:space:]]*"127.0.0.1:8080"|"listen": "0.0.0.0:8080"|' "$1"
-        printf '%s\n' "Seeded $1 with listen 0.0.0.0:8080 so it is reachable through published ports."
+        sed -i 's|"listen"[[:space:]]*:[[:space:]]*"127.0.0.1:8080"|"listen": "0.0.0.0:10000"|' "$1"
+        printf '%s\n' "Seeded $1 with listen 0.0.0.0:10000 so it is reachable through published ports."
+    fi
+    if grep -q '"listen"[[:space:]]*:[[:space:]]*"127.0.0.1:10000"' "$1"; then
+        sed -i 's|"listen"[[:space:]]*:[[:space:]]*"127.0.0.1:10000"|"listen": "0.0.0.0:10000"|' "$1"
+        printf '%s\n' "Seeded $1 with listen 0.0.0.0:10000 so it is reachable through published ports."
     fi
 }
 

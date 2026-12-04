@@ -1,5 +1,4 @@
 // fetch wrapper: JSON handling, CSRF for writes, 401 routed to the login view.
-import * as store from "./store.js";
 import { t } from "./i18n.js";
 
 let csrf = "";
@@ -49,11 +48,8 @@ export async function api(path, options = {}) {
   return data;
 }
 
-// Client-facing API base derived from the configured listen address.
+// In this single-port fork the API and WebUI share the page's origin, which
+// also keeps the displayed base correct behind a TLS-terminating proxy.
 export function derivedAPIBase() {
-  const config = store.get("config");
-  const listen = config?.effective?.listen || config?.listen || ":8080";
-  const match = listen.match(/^\[.*\]:(\d+)$/) || listen.match(/:(\d+)$/);
-  const port = match?.[1] || "8080";
-  return `${location.protocol}//${location.hostname}:${port}`;
+  return location.origin;
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,13 +22,13 @@ import (
 // version remains the linker injection point used by release builds.
 var version = "dev"
 
-// main loads the configuration, starts the gateway runtime and the API and
-// WebUI servers, and shuts them down on SIGINT or SIGTERM.
+// main loads the configuration, starts the gateway runtime and its single
+// API/WebUI server, and shuts it down on SIGINT or SIGTERM.
 func main() {
 	buildinfo.Version = version
 	configPath := flag.String("config", "config.json", "path to config.json")
 	listen := flag.String("listen", "", "override the configured API listen address")
-	webListen := flag.String("web-listen", "", "override the configured WebUI listen address")
+	webListen := flag.String("web-listen", "", "deprecated: the WebUI shares the API listen address")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
@@ -42,6 +43,13 @@ func main() {
 	}
 	if *webListen != "" {
 		cfg.WebUI.Listen = *webListen
+	}
+	// This fork serves the inference API and the management WebUI on one
+	// listener. The WebUI always shares the API address, so webui.listen and
+	// -web-listen are accepted for compatibility but no longer create a second
+	// server.
+	if cfg.WebUI.Enabled {
+		cfg.WebUI.Listen = cfg.Listen
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -65,20 +73,18 @@ func main() {
 	}
 	defer manager.Shutdown()
 
-	apiServer := &http.Server{
-		Addr: cfg.Listen, Handler: manager.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second,
-	}
-	servers := []*http.Server{apiServer}
-	go serveHTTP(cancel, logger, apiServer, "api")
-
+	handler := manager.Handler()
+	component := "api"
 	if cfg.WebUI.Enabled {
 		admin := adminui.New(manager, monitor, hub, logger)
-		webServer := &http.Server{
-			Addr: cfg.WebUI.Listen, Handler: admin.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second,
-		}
-		servers = append(servers, webServer)
-		go serveHTTP(cancel, logger, webServer, "webui")
+		handler = combineHandlers(handler, admin.Handler())
+		component = "api+webui"
 	}
+	apiServer := &http.Server{
+		Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second,
+	}
+	servers := []*http.Server{apiServer}
+	go serveHTTP(cancel, logger, apiServer, component)
 
 	<-ctx.Done()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -88,6 +94,18 @@ func main() {
 			logger.Error("graceful shutdown failed", "component", "server", "event", "shutdown_failed", "address", server.Addr, "error", err)
 		}
 	}
+}
+
+// combineHandlers serves the inference API on /v1 and /healthz and the
+// management WebUI on every other path, so both share one listener.
+func combineHandlers(api, web http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/v1/") {
+			api.ServeHTTP(w, r)
+			return
+		}
+		web.ServeHTTP(w, r)
+	})
 }
 
 // serveHTTP serves server until it is shut down. An unexpected stop is logged

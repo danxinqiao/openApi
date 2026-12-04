@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1
+
+# Minimal single-port image: static Go binary, CA certificates and the
+# deployment config baked into /data/config.json.
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+
+RUN apk add --no-cache ca-certificates
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+RUN CGO_ENABLED=0 \
+    GOOS="${TARGETOS:-linux}" \
+    GOARCH="${TARGETARCH:-amd64}" \
+    go build \
+      -trimpath \
+      -tags netgo,osusergo \
+      -ldflags="-s -w -buildid= -X main.version=${VERSION}" \
+      -o /out/opencode2api ./cmd/opencode2api
+
+# /data is the writable state directory (config, caches). Create it with the
+# nonroot owner so the baked config and runtime caches stay writable.
+RUN mkdir -p /out/data && touch /out/data/.keep && chown -R 65532:65532 /out/data
+
+FROM scratch
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/opencode2api /opencode2api
+COPY --from=builder --chown=65532:65532 /out/data/ /data/
+# The deployment has no external volume: keep the full config in the image so
+# the process can start on platforms where only a port is exposed.
+COPY --chown=65532:65532 deploy/runtime-config.json /data/config.json
+
+# Keep the Go runtime small on a 0.5 CPU / 0.5 GiB VPS. Raise GOMEMLIMIT if the
+# container gets more memory, or lower it when a hard cgroup limit is smaller.
+ENV GOMAXPROCS=1 \
+    GOMEMLIMIT=300MiB
+
+USER 65532:65532
+EXPOSE 10000
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
+
+ENTRYPOINT ["/opencode2api", "-config", "/data/config.json"]

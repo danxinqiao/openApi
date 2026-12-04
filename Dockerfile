@@ -33,19 +33,19 @@ COPY --chown=opencode2api:opencode2api config.example.json /app/config.example.j
 COPY LICENSE /usr/share/licenses/opencode2api/LICENSE
 LABEL org.opencontainers.image.licenses="GPL-3.0-or-later"
 
-# LISTEN_ADDRESS / WEBUI_LISTEN_ADDRESS are intentionally unset: config.json is
-# authoritative. Export them to override the configured listen addresses.
+# This single-port fork serves the API and WebUI on 10000. Export the address
+# variables only when the platform publishes a different port.
 ENV CONFIG_PATH=/var/lib/opencode2api/config.json \
     CONFIG_SEED_PATH= \
-    LISTEN_ADDRESS= \
-    WEBUI_LISTEN_ADDRESS= \
+    LISTEN_ADDRESS=0.0.0.0:10000 \
+    WEBUI_LISTEN_ADDRESS=0.0.0.0:10000 \
     STATE_DIR=/var/lib/opencode2api
 
 WORKDIR /app
 
-EXPOSE 8080 8081
+EXPOSE 10000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
+    CMD wget -q -O /dev/null http://127.0.0.1:10000/healthz || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint"]

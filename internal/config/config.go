@@ -350,7 +350,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("parse %s: %w", path, err)
 	}
 	cfg := Config{
-		Listen:      "127.0.0.1:8080",
+		Listen:      "0.0.0.0:10000",
 		Anonymous:   false,
 		Warp:        WarpConfig{PoolSize: 2, Stack: string(warp.DefaultStack)},
 		Upstream:    UpstreamConfig{Zen: "https://opencode.ai/zen", Go: "https://opencode.ai/zen/go", Anonymous: "https://opencode.ai/inference"},
@@ -358,7 +358,7 @@ func Load(path string) (Config, error) {
 		Models:      ModelsConfig{RefreshSeconds: 300, Protocols: map[string]string{}},
 		Performance: PerformanceConfig{MaxIdleConns: 2048, MaxIdleConnsPerHost: 256, MaxConnsPerHost: 0, IdleConnTimeoutSeconds: 120, ConnectTimeoutSeconds: 5, FailureCooldownSeconds: 15},
 		Logging:     LoggingConfig{Level: "info", RingSize: 2000},
-		WebUI:       WebUIConfig{Listen: "0.0.0.0:8081", SessionTTLMinutes: 720},
+		WebUI:       WebUIConfig{Listen: "0.0.0.0:10000", SessionTTLMinutes: 720},
 		Prefer:      TierGo,
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -527,6 +527,9 @@ func Normalize(path string, cfg Config) (Config, error) {
 		if cfg.WebUI.SessionTTLMinutes < 5 || cfg.WebUI.SessionTTLMinutes > 10080 {
 			return Config{}, errors.New("webui.session_ttl_minutes must be between 5 and 10080")
 		}
+		// This fork serves the management WebUI on the API listener, so the
+		// configured WebUI address is normalized to the API address.
+		cfg.WebUI.Listen = cfg.Listen
 	}
 	for _, raw := range cfg.RuntimeProxies() {
 		if err := ValidateProxyEntry(raw); err != nil {
