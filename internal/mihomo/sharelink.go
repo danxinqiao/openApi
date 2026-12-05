@@ -1,6 +1,7 @@
 package mihomo
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,7 +30,7 @@ const (
 // as a file provider. It reports the detected format and how many lines it had
 // to drop because no supported protocol could be built from them.
 func NormalizeSubscription(body []byte) ([]byte, string, int, error) {
-	if len(strings.TrimSpace(string(body))) == 0 {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, "", 0, errors.New("subscription is empty")
 	}
 	if hasClashProvider(body) {
@@ -47,11 +48,18 @@ func NormalizeSubscription(body []byte) ([]byte, string, int, error) {
 }
 
 // hasClashProvider reports whether the body already is a Clash provider: a
-// top-level proxies: or proxy-providers: block is all mihomo needs.
+// top-level proxies: or proxy-providers: block is all mihomo needs. It scans
+// bytes so detecting the format does not copy and split the whole body.
 func hasClashProvider(body []byte) bool {
-	for _, line := range strings.Split(string(body), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "proxies:") || strings.HasPrefix(trimmed, "proxy-providers:") {
+	for len(body) > 0 {
+		var line []byte
+		if i := bytes.IndexByte(body, '\n'); i >= 0 {
+			line, body = body[:i], body[i+1:]
+		} else {
+			line, body = body, nil
+		}
+		trimmed := bytes.TrimSpace(line)
+		if bytes.HasPrefix(trimmed, []byte("proxies:")) || bytes.HasPrefix(trimmed, []byte("proxy-providers:")) {
 			return true
 		}
 	}

@@ -47,9 +47,10 @@ func (g *Gateway) warpUsesBun(baseURL, model string) bool {
 }
 
 // warpLease is one acquired WARP exit together with the HTTP clients that dial
-// through it. Every client is per-attempt: the exit is released as soon as the
-// response body is closed, so pooled connections must be closed at the same
-// time.
+// through it. The clients are cached per exit (see warpClientCache), so a later
+// request routed through the same exit reuses its TLS connection instead of
+// paying for another handshake. Closing the lease only releases the exit; the
+// cached clients stay idle until the cache evicts them.
 type warpLease struct {
 	lease   *warp.Lease
 	pool    *warp.Pool
@@ -59,11 +60,126 @@ type warpLease struct {
 	once    sync.Once
 }
 
+const (
+	// warpClientCacheLimit bounds the per-exit clients kept for connection
+	// reuse. The pool itself is small; the limit only matters after rotation.
+	warpClientCacheLimit = 8
+	// warpIdleConnsPerHost keeps a few idle connections per WARP exit. These
+	// are userspace tunnel sockets, so a large idle pool costs more than the
+	// handshake it saves.
+	warpIdleConnsPerHost = 4
+)
+
+type warpClientEntry struct {
+	regularTransport *http.Transport
+	bunTransport     *httpx.BunTransport
+	regular          *http.Client
+	bun              *http.Client
+	usedAt           time.Time
+}
+
+func (e *warpClientEntry) closeIdle() {
+	if e == nil {
+		return
+	}
+	if e.regularTransport != nil {
+		e.regularTransport.CloseIdleConnections()
+	}
+	if e.bunTransport != nil {
+		e.bunTransport.CloseIdleConnections()
+	}
+}
+
+// warpClientCache keeps one client pair per WARP exit. Keying by the exit (not
+// just the host) is what keeps connections on the tunnel that produced them;
+// a shared transport would happily send a request through another exit's idle
+// connection. Entries expire after the idle timeout and the oldest is dropped
+// when the cache is full.
+type warpClientCache struct {
+	mu      sync.Mutex
+	entries map[string]*warpClientEntry
+	limit   int
+	ttl     time.Duration
+}
+
+func newWarpClientCache(limit int, ttl time.Duration) *warpClientCache {
+	if limit < 1 {
+		limit = 1
+	}
+	return &warpClientCache{entries: make(map[string]*warpClientEntry), limit: limit, ttl: ttl}
+}
+
+func (c *warpClientCache) get(key string, build func() (*warpClientEntry, error)) (*warpClientEntry, error) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok {
+		entry.usedAt = now
+		return entry, nil
+	}
+	for k, entry := range c.entries {
+		if c.ttl > 0 && now.Sub(entry.usedAt) >= c.ttl {
+			entry.closeIdle()
+			delete(c.entries, k)
+		}
+	}
+	for len(c.entries) >= c.limit {
+		oldestKey := ""
+		var oldest time.Time
+		for k, entry := range c.entries {
+			if oldestKey == "" || entry.usedAt.Before(oldest) {
+				oldestKey, oldest = k, entry.usedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		c.entries[oldestKey].closeIdle()
+		delete(c.entries, oldestKey)
+	}
+	entry, err := build()
+	if err != nil {
+		return nil, err
+	}
+	entry.usedAt = now
+	c.entries[key] = entry
+	return entry, nil
+}
+
+func (c *warpClientCache) closeAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		entry.closeIdle()
+		delete(c.entries, key)
+	}
+}
+
 func (g *Gateway) newWarpLease(lease *warp.Lease, useBun bool) (*warpLease, error) {
+	entry, err := g.warpClients.get(lease.String(), func() (*warpClientEntry, error) {
+		return g.buildWarpClients(lease)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &warpLease{
+		lease:   lease,
+		pool:    g.warp,
+		regular: entry.regular,
+		bun:     entry.bun,
+		useBun:  useBun,
+	}, nil
+}
+
+func (g *Gateway) buildWarpClients(lease *warp.Lease) (*warpClientEntry, error) {
 	perf := g.cfg.Performance
 	dial := func(ctx context.Context, _, address string) (net.Conn, error) {
 		return lease.DialContext(ctx, lease.DialNetwork(), address)
 	}
+	maxIdlePerHost := min(perf.MaxIdleConnsPerHost, warpIdleConnsPerHost)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = dial
@@ -81,8 +197,8 @@ func (g *Gateway) newWarpLease(lease *warp.Lease, useBun bool) (*warpLease, erro
 		tlsCfg.NextProtos = []string{"http/1.1"}
 		transport.TLSClientConfig = tlsCfg
 	}
-	transport.MaxIdleConns = perf.MaxIdleConns
-	transport.MaxIdleConnsPerHost = perf.MaxIdleConnsPerHost
+	transport.MaxIdleConns = max(perf.MaxIdleConns, maxIdlePerHost)
+	transport.MaxIdleConnsPerHost = maxIdlePerHost
 	transport.MaxConnsPerHost = perf.MaxConnsPerHost
 	transport.IdleConnTimeout = time.Duration(perf.IdleConnTimeoutSeconds) * time.Second
 	transport.ResponseHeaderTimeout = g.attemptTimeout
@@ -91,18 +207,17 @@ func (g *Gateway) newWarpLease(lease *warp.Lease, useBun bool) (*warpLease, erro
 		ConnectTimeout:        time.Duration(perf.ConnectTimeoutSeconds) * time.Second,
 		ResponseHeaderTimeout: g.attemptTimeout,
 		IdleConnTimeout:       transport.IdleConnTimeout,
-		MaxIdleConnsPerHost:   perf.MaxIdleConnsPerHost,
+		MaxIdleConnsPerHost:   maxIdlePerHost,
 	})
 	if err != nil {
 		return nil, err
 	}
 	rejectRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &warpLease{
-		lease:   lease,
-		pool:    g.warp,
-		regular: &http.Client{Transport: transport, CheckRedirect: rejectRedirect},
-		bun:     &http.Client{Transport: bun, CheckRedirect: rejectRedirect},
-		useBun:  useBun,
+	return &warpClientEntry{
+		regularTransport: transport,
+		bunTransport:     bun,
+		regular:          &http.Client{Transport: transport, CheckRedirect: rejectRedirect},
+		bun:              &http.Client{Transport: bun, CheckRedirect: rejectRedirect},
 	}, nil
 }
 
@@ -118,8 +233,6 @@ func (l *warpLease) close() {
 		return
 	}
 	l.once.Do(func() {
-		l.bun.CloseIdleConnections()
-		l.regular.CloseIdleConnections()
 		l.lease.Release()
 	})
 }

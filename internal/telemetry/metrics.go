@@ -273,36 +273,60 @@ func (ring *upstreamAttemptBuffer) Snapshot(cutoff time.Time, limit int) []Upstr
 	return result
 }
 
-// Metrics aggregates request, token usage and upstream attempt statistics for
-// the WebUI monitor: totals since start plus a per-minute view of the last
-// hour. The request counters are atomic; mu guards everything else.
-type Metrics struct {
-	started         time.Time
-	active          atomic.Int64
-	activeStreams   atomic.Int64
-	total           atomic.Uint64
-	success         atomic.Uint64
-	errors          atomic.Uint64
+// metricsShardCount is the number of independent aggregation shards. Record
+// and RecordAttempt pick one per call, so the maps and token counters of
+// concurrent requests no longer serialize on a single mutex. Snapshot merges
+// the shards.
+const metricsShardCount = 8
+
+// metricsShard holds one slice of the per-minute and lifetime aggregates.
+type metricsShard struct {
 	mu              sync.Mutex
 	buckets         [60]metricBucket
 	lifetimeUsage   UsagePeriod
 	sessionSeen     map[string]int64
 	attemptLifetime AttemptAggregate
 	attemptBuckets  [60]attemptBucket
-	recentRequests  upstreamRequestBuffer
-	recentAttempts  upstreamAttemptBuffer
+}
+
+// Metrics aggregates request, token usage and upstream attempt statistics for
+// the WebUI monitor: totals since start plus a per-minute view of the last
+// hour. The request counters are atomic; each shard's mu guards its own maps.
+// The recent-request rings use recentMu, which is only held for the short
+// append.
+type Metrics struct {
+	started        time.Time
+	active         atomic.Int64
+	activeStreams  atomic.Int64
+	total          atomic.Uint64
+	success        atomic.Uint64
+	errors         atomic.Uint64
+	nextShard      atomic.Uint64
+	shards         [metricsShardCount]metricsShard
+	recentMu       sync.Mutex
+	recentRequests upstreamRequestBuffer
+	recentAttempts upstreamAttemptBuffer
 }
 
 // Monitor creates an empty Metrics whose uptime starts now.
 func Monitor() *Metrics {
-	return &Metrics{
-		started:         time.Now().UTC(),
-		lifetimeUsage:   usagePeriod(),
-		sessionSeen:     make(map[string]int64),
-		attemptLifetime: attemptAggregate(),
-		recentRequests:  upstreamRequestRing(),
-		recentAttempts:  upstreamAttemptRing(),
+	m := &Metrics{
+		started:        time.Now().UTC(),
+		recentRequests: upstreamRequestRing(),
+		recentAttempts: upstreamAttemptRing(),
 	}
+	for index := range m.shards {
+		shard := &m.shards[index]
+		shard.lifetimeUsage = usagePeriod()
+		shard.sessionSeen = make(map[string]int64)
+		shard.attemptLifetime = attemptAggregate()
+	}
+	return m
+}
+
+// shard returns the shard that accounts the next request.
+func (m *Metrics) shard() *metricsShard {
+	return &m.shards[m.nextShard.Add(1)%metricsShardCount]
 }
 
 // BeginStream records a stream entering its response body phase.
@@ -329,8 +353,9 @@ func (m *Metrics) Record(endpoint string, status int, duration time.Duration, me
 		m.errors.Add(1)
 	}
 	minute := time.Now().Unix() / 60
-	m.mu.Lock()
-	bucket := &m.buckets[minute%60]
+	shard := m.shard()
+	shard.mu.Lock()
+	bucket := &shard.buckets[minute%60]
 	if bucket.minute != minute {
 		bucket.reset(minute)
 	}
@@ -359,45 +384,48 @@ func (m *Metrics) Record(endpoint string, status int, duration time.Duration, me
 		if meta.Tier != "" {
 			bucket.tiers[meta.Tier]++
 			bucket.usageRequests++
-			m.lifetimeUsage.Requests++
+			shard.lifetimeUsage.Requests++
 			if meta.UsageReported {
 				bucket.usageReported++
-				m.lifetimeUsage.Reported++
+				shard.lifetimeUsage.Reported++
 			}
 			tokens := tokenCounts(meta.Usage)
 			addTokenCounts(&bucket.tokens, tokens)
-			addTokenCounts(&m.lifetimeUsage.Tokens, tokens)
+			addTokenCounts(&shard.lifetimeUsage.Tokens, tokens)
 			addTokenMap(bucket.usageModels, meta.Model, tokens)
 			addTokenMap(bucket.usageTiers, meta.Tier, tokens)
-			addTokenMap(m.lifetimeUsage.Models, meta.Model, tokens)
-			addTokenMap(m.lifetimeUsage.Tiers, meta.Tier, tokens)
+			addTokenMap(shard.lifetimeUsage.Models, meta.Model, tokens)
+			addTokenMap(shard.lifetimeUsage.Tiers, meta.Tier, tokens)
 			addTokenMap(bucket.usageSessions, meta.Session, tokens)
-			m.addLifetimeSessionLocked(meta.Session, tokens)
+			shard.addLifetimeSession(meta.Session, tokens)
 			addServerKeyUsage(bucket.usageKeys, meta.ServerKeyID, ServerKeyUsage{Requests: 1, TokenCounts: tokens})
-			addServerKeyUsage(m.lifetimeUsage.ServerKeys, meta.ServerKeyID, ServerKeyUsage{Requests: 1, TokenCounts: tokens})
-		}
-		if meta.Request != "" && meta.Model != "" {
-			request := UpstreamRequest{
-				Time: time.Now().UTC(), RequestID: meta.Request, Session: meta.Session, ServerKeyID: meta.ServerKeyID, Model: meta.Model, Tier: meta.Tier,
-				KeyID: meta.KeyID, Channel: meta.Channel, Anonymous: meta.Anonymous, Proxy: meta.Proxy,
-				Attempts: meta.Attempts, Status: status, DurationMS: max(duration.Milliseconds(), 0),
-				Success: success,
-			}
-			if request.Channel == "" {
-				request.Channel = "not_routed"
-			}
-			if request.Anonymous {
-				request.KeyID = "anonymous"
-			}
-			request.Outcome = requestOutcome(status, request.Channel)
-			if meta.Outcome != "" {
-				request.Outcome = meta.Outcome
-			}
-			m.recentRequests.PruneBefore(request.Time.Add(-time.Hour))
-			m.recentRequests.Add(request)
+			addServerKeyUsage(shard.lifetimeUsage.ServerKeys, meta.ServerKeyID, ServerKeyUsage{Requests: 1, TokenCounts: tokens})
 		}
 	}
-	m.mu.Unlock()
+	shard.mu.Unlock()
+	if meta != nil && meta.Request != "" && meta.Model != "" {
+		request := UpstreamRequest{
+			RequestID: meta.Request, Session: meta.Session, ServerKeyID: meta.ServerKeyID, Model: meta.Model, Tier: meta.Tier,
+			KeyID: meta.KeyID, Channel: meta.Channel, Anonymous: meta.Anonymous, Proxy: meta.Proxy,
+			Attempts: meta.Attempts, Status: status, DurationMS: max(duration.Milliseconds(), 0),
+			Success: success,
+		}
+		if request.Channel == "" {
+			request.Channel = "not_routed"
+		}
+		if request.Anonymous {
+			request.KeyID = "anonymous"
+		}
+		request.Outcome = requestOutcome(status, request.Channel)
+		if meta.Outcome != "" {
+			request.Outcome = meta.Outcome
+		}
+		m.recentMu.Lock()
+		request.Time = time.Now().UTC()
+		m.recentRequests.PruneBefore(request.Time.Add(-time.Hour))
+		m.recentRequests.Add(request)
+		m.recentMu.Unlock()
+	}
 }
 
 // metricEndpoint bounds label cardinality before authentication or routing.
@@ -447,16 +475,19 @@ func (m *Metrics) RecordAttempt(attempt UpstreamAttempt) {
 		attempt.Time = attempt.Time.UTC()
 	}
 	minute := attempt.Time.Unix() / 60
-	m.mu.Lock()
-	recordAttemptAggregate(&m.attemptLifetime, attempt)
-	bucket := &m.attemptBuckets[minute%60]
+	shard := m.shard()
+	shard.mu.Lock()
+	recordAttemptAggregate(&shard.attemptLifetime, attempt)
+	bucket := &shard.attemptBuckets[minute%60]
 	if bucket.minute != minute {
 		*bucket = attemptBucket{minute: minute, aggregate: attemptAggregate()}
 	}
 	recordAttemptAggregate(&bucket.aggregate, attempt)
+	shard.mu.Unlock()
+	m.recentMu.Lock()
 	m.recentAttempts.PruneBefore(attempt.Time.Add(-time.Hour))
 	m.recentAttempts.Add(attempt)
-	m.mu.Unlock()
+	m.recentMu.Unlock()
 }
 
 // MonitorSnapshot is the WebUI monitor view of Metrics. Lifetime covers the
@@ -511,18 +542,21 @@ type MetricSeries struct {
 func (m *Metrics) ServerKeyUsage() (lifetime, window map[string]ServerKeyUsage) {
 	nowMinute := time.Now().Unix() / 60
 	lifetime, window = make(map[string]ServerKeyUsage), make(map[string]ServerKeyUsage)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for key, value := range m.lifetimeUsage.ServerKeys {
-		lifetime[key] = value
-	}
-	for offset := int64(0); offset < 60; offset++ {
-		minute := nowMinute - offset
-		if bucket := &m.buckets[minute%60]; bucket.minute == minute {
-			for key, value := range bucket.usageKeys {
-				addServerKeyUsage(window, key, value)
+	for index := range m.shards {
+		shard := &m.shards[index]
+		shard.mu.Lock()
+		for key, value := range shard.lifetimeUsage.ServerKeys {
+			addServerKeyUsage(lifetime, key, value)
+		}
+		for offset := int64(0); offset < 60; offset++ {
+			minute := nowMinute - offset
+			if bucket := &shard.buckets[minute%60]; bucket.minute == minute {
+				for key, value := range bucket.usageKeys {
+					addServerKeyUsage(window, key, value)
+				}
 			}
 		}
+		shard.mu.Unlock()
 	}
 	return lifetime, window
 }
@@ -534,56 +568,69 @@ func (m *Metrics) Snapshot() MonitorSnapshot {
 	window := MetricSummary{}
 	var histogram [11]uint64
 	endpoints, models, tiers, statuses := map[string]uint64{}, map[string]uint64{}, map[string]uint64{}, map[string]uint64{}
-	series := make([]MetricSeries, 0, 60)
+	series := make([]MetricSeries, 60)
+	for offset := 0; offset < 60; offset++ {
+		minute := nowMinute - int64(59-offset)
+		series[offset].Minute = time.Unix(minute*60, 0).UTC()
+	}
 	usageWindow := usagePeriod()
 	upstreamWindow := attemptAggregate()
-	var recentRequests []UpstreamRequest
-	var recentAttempts []UpstreamAttempt
-	m.mu.Lock()
-	for offset := int64(59); offset >= 0; offset-- {
-		minute := nowMinute - offset
-		bucket := &m.buckets[minute%60]
-		entry := MetricSeries{Minute: time.Unix(minute*60, 0).UTC()}
-		if bucket.minute == minute {
-			entry.Total, entry.Success, entry.Errors = bucket.total, bucket.success, bucket.errors
-			entry.InputTokens, entry.OutputTokens = bucket.tokens.Input, bucket.tokens.Output
-			entry.CachedTokens, entry.ReasoningTokens, entry.TotalTokens = bucket.tokens.Cached, bucket.tokens.Reasoning, bucket.tokens.Total
-			entry.UsageReported = bucket.usageReported
-			window.Total += bucket.total
-			window.Success += bucket.success
-			window.Errors += bucket.errors
-			window.AverageMS += float64(bucket.duration)
-			for i := range histogram {
-				histogram[i] += bucket.histogram[i]
+	usageLifetime := usagePeriod()
+	upstreamLifetime := attemptAggregate()
+	for index := range m.shards {
+		shard := &m.shards[index]
+		shard.mu.Lock()
+		for slot := 0; slot < 60; slot++ {
+			minute := nowMinute - int64(59-slot)
+			bucket := &shard.buckets[minute%60]
+			if bucket.minute == minute {
+				entry := &series[slot]
+				entry.Total += bucket.total
+				entry.Success += bucket.success
+				entry.Errors += bucket.errors
+				entry.InputTokens += bucket.tokens.Input
+				entry.OutputTokens += bucket.tokens.Output
+				entry.CachedTokens += bucket.tokens.Cached
+				entry.ReasoningTokens += bucket.tokens.Reasoning
+				entry.TotalTokens += bucket.tokens.Total
+				entry.UsageReported += bucket.usageReported
+				window.Total += bucket.total
+				window.Success += bucket.success
+				window.Errors += bucket.errors
+				window.AverageMS += float64(bucket.duration)
+				for i := range histogram {
+					histogram[i] += bucket.histogram[i]
+				}
+				mergeCounts(endpoints, bucket.endpoints)
+				mergeCounts(models, bucket.models)
+				mergeCounts(tiers, bucket.tiers)
+				mergeCounts(statuses, bucket.statuses)
+				usageWindow.Requests += bucket.usageRequests
+				usageWindow.Reported += bucket.usageReported
+				addTokenCounts(&usageWindow.Tokens, bucket.tokens)
+				mergeTokenMaps(usageWindow.Models, bucket.usageModels)
+				mergeTokenMaps(usageWindow.Tiers, bucket.usageTiers)
+				mergeTokenMaps(usageWindow.Sessions, bucket.usageSessions)
+				for key, value := range bucket.usageKeys {
+					addServerKeyUsage(usageWindow.ServerKeys, key, value)
+				}
 			}
-			mergeCounts(endpoints, bucket.endpoints)
-			mergeCounts(models, bucket.models)
-			mergeCounts(tiers, bucket.tiers)
-			mergeCounts(statuses, bucket.statuses)
-			usageWindow.Requests += bucket.usageRequests
-			usageWindow.Reported += bucket.usageReported
-			addTokenCounts(&usageWindow.Tokens, bucket.tokens)
-			mergeTokenMaps(usageWindow.Models, bucket.usageModels)
-			mergeTokenMaps(usageWindow.Tiers, bucket.usageTiers)
-			mergeTokenMaps(usageWindow.Sessions, bucket.usageSessions)
-			for key, value := range bucket.usageKeys {
-				addServerKeyUsage(usageWindow.ServerKeys, key, value)
+			attemptBucket := &shard.attemptBuckets[minute%60]
+			if attemptBucket.minute == minute {
+				mergeAttemptAggregate(&upstreamWindow, attemptBucket.aggregate)
 			}
 		}
-		attemptBucket := &m.attemptBuckets[minute%60]
-		if attemptBucket.minute == minute {
-			mergeAttemptAggregate(&upstreamWindow, attemptBucket.aggregate)
-		}
-		series = append(series, entry)
+		mergeUsagePeriod(&usageLifetime, shard.lifetimeUsage)
+		mergeAttemptAggregate(&upstreamLifetime, shard.attemptLifetime)
+		shard.mu.Unlock()
 	}
-	usageLifetime := cloneUsagePeriod(m.lifetimeUsage)
-	upstreamLifetime := cloneAttemptAggregate(m.attemptLifetime)
 	cutoff := time.Now().Add(-time.Hour)
+	m.recentMu.Lock()
 	m.recentRequests.PruneBefore(cutoff)
 	m.recentAttempts.PruneBefore(cutoff)
-	recentRequests = m.recentRequests.Snapshot(cutoff, monitorRecentOutputLimit)
-	recentAttempts = m.recentAttempts.Snapshot(cutoff, monitorRecentOutputLimit)
-	m.mu.Unlock()
+	recentRequests := m.recentRequests.Snapshot(cutoff, monitorRecentOutputLimit)
+	recentAttempts := m.recentAttempts.Snapshot(cutoff, monitorRecentOutputLimit)
+	m.recentMu.Unlock()
 	finalizeUsagePeriod(&usageLifetime)
 	finalizeUsagePeriod(&usageWindow)
 	finalizeAttemptAggregate(&upstreamLifetime)
@@ -659,45 +706,47 @@ func mergeTokenMaps(target, source map[string]TokenCounts) {
 	}
 }
 
-// maxLifetimeSessions bounds the lifetime per-session burn map. Session IDs
-// are high-cardinality (one per conversation), so an unbounded map grows
+// maxLifetimeSessions bounds each shard's lifetime per-session burn map, so a
+// snapshot keeps at most metricsShardCount times this many sessions. Session
+// IDs are high-cardinality (one per conversation), so an unbounded map grows
 // forever. When full, the least recently seen session is evicted: evicting the
 // smallest total would drop the newest conversation first, so every new
 // session would push out the previous one. Buckets and snapshots are
 // short-lived and stay uncapped.
 const maxLifetimeSessions = 500
 
-// addLifetimeSessionLocked adds tokens to the lifetime total of session and
+// addLifetimeSession adds tokens to the shard's lifetime total of session and
 // marks it as just seen, evicting the least recently seen session first when
-// the map is full. The caller holds m.mu.
-func (m *Metrics) addLifetimeSessionLocked(session string, tokens TokenCounts) {
+// the map is full. The caller holds s.mu.
+func (s *metricsShard) addLifetimeSession(session string, tokens TokenCounts) {
 	if session == "" {
 		return
 	}
-	if _, ok := m.lifetimeUsage.Sessions[session]; !ok && len(m.lifetimeUsage.Sessions) >= maxLifetimeSessions {
+	if _, ok := s.lifetimeUsage.Sessions[session]; !ok && len(s.lifetimeUsage.Sessions) >= maxLifetimeSessions {
 		victim, oldest := "", int64(0)
-		for key, seen := range m.sessionSeen {
+		for key, seen := range s.sessionSeen {
 			if victim == "" || seen < oldest {
 				victim, oldest = key, seen
 			}
 		}
-		delete(m.lifetimeUsage.Sessions, victim)
-		delete(m.sessionSeen, victim)
+		delete(s.lifetimeUsage.Sessions, victim)
+		delete(s.sessionSeen, victim)
 	}
-	m.sessionSeen[session] = time.Now().UnixNano()
-	addTokenMap(m.lifetimeUsage.Sessions, session, tokens)
+	s.sessionSeen[session] = time.Now().UnixNano()
+	addTokenMap(s.lifetimeUsage.Sessions, session, tokens)
 }
 
-func cloneUsagePeriod(source UsagePeriod) UsagePeriod {
-	result := usagePeriod()
-	result.Requests, result.Reported, result.Tokens = source.Requests, source.Reported, source.Tokens
-	mergeTokenMaps(result.Models, source.Models)
-	mergeTokenMaps(result.Tiers, source.Tiers)
-	mergeTokenMaps(result.Sessions, source.Sessions)
+// mergeUsagePeriod adds source into target.
+func mergeUsagePeriod(target *UsagePeriod, source UsagePeriod) {
+	target.Requests += source.Requests
+	target.Reported += source.Reported
+	addTokenCounts(&target.Tokens, source.Tokens)
+	mergeTokenMaps(target.Models, source.Models)
+	mergeTokenMaps(target.Tiers, source.Tiers)
+	mergeTokenMaps(target.Sessions, source.Sessions)
 	for key, value := range source.ServerKeys {
-		addServerKeyUsage(result.ServerKeys, key, value)
+		addServerKeyUsage(target.ServerKeys, key, value)
 	}
-	return result
 }
 
 func finalizeUsagePeriod(period *UsagePeriod) {
@@ -755,12 +804,6 @@ func mergeAttemptMaps(target, source map[string]AttemptCounts) {
 		current.Failed += value.Failed
 		target[key] = current
 	}
-}
-
-func cloneAttemptAggregate(source AttemptAggregate) AttemptAggregate {
-	result := attemptAggregate()
-	mergeAttemptAggregate(&result, source)
-	return result
 }
 
 func finalizeAttemptAggregate(aggregate *AttemptAggregate) {

@@ -161,18 +161,102 @@ type scopedLogAttr struct {
 	groups []string
 }
 
+// asyncLogQueue is the number of encoded records buffered before a writer
+// blocks. It absorbs bursts and a briefly slow log file without changing the
+// no-loss behavior of the previous synchronous sink.
+const asyncLogQueue = 4096
+
+// asyncLogWriter serializes record writes on one goroutine so JSON encoding is
+// the only log work left on the request path. A full queue blocks the caller,
+// which degrades to the previous synchronous behavior instead of dropping
+// records.
+type asyncLogWriter struct {
+	sink  io.Writer
+	lines chan []byte
+	done  chan struct{}
+	once  sync.Once
+	wg    sync.WaitGroup
+
+	// mu makes Close and Write mutually exclusive: after done is closed, a send
+	// on the still-open lines channel could win the select and be dropped once
+	// run has drained, so the closed check has to happen under the same lock the
+	// send does.
+	mu     sync.RWMutex
+	closed bool
+}
+
+func newAsyncLogWriter(sink io.Writer) *asyncLogWriter {
+	writer := &asyncLogWriter{sink: sink, lines: make(chan []byte, asyncLogQueue), done: make(chan struct{})}
+	writer.wg.Add(1)
+	go writer.run()
+	return writer
+}
+
+func (w *asyncLogWriter) Write(data []byte) (int, error) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	line := make([]byte, len(data))
+	copy(line, data)
+	select {
+	case <-w.done:
+		return 0, io.ErrClosedPipe
+	case w.lines <- line:
+		return len(data), nil
+	}
+}
+
+func (w *asyncLogWriter) run() {
+	defer w.wg.Done()
+	for {
+		select {
+		case line := <-w.lines:
+			_, _ = w.sink.Write(line)
+		case <-w.done:
+			for {
+				select {
+				case line := <-w.lines:
+					_, _ = w.sink.Write(line)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// Close drains queued records and stops the writer. Call it after logging ends.
+func (w *asyncLogWriter) Close() error {
+	w.once.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		close(w.done)
+		w.mu.Unlock()
+		w.wg.Wait()
+	})
+	return nil
+}
+
 // StructuredLogger returns a logger that writes JSON to stdout and mirrors
 // every record into hub. Both outputs pass through redactor, and attributes
 // whose keys mention a password, authorization, cookie or secret are masked.
-func StructuredLogger(level *slog.LevelVar, hub *LogBroker, redactor *config.Redactor, file *LogFile) *slog.Logger {
-	if file == nil {
-		return structuredLogger(os.Stdout, level, hub, redactor)
+// The returned closer flushes queued output and must be closed after logging
+// ends but before the log file is closed.
+func StructuredLogger(level *slog.LevelVar, hub *LogBroker, redactor *config.Redactor, file *LogFile) (*slog.Logger, io.Closer) {
+	var sink io.Writer = os.Stdout
+	if file != nil {
+		sink = &multiSink{stdout: os.Stdout, file: file}
 	}
-	base := slog.NewJSONHandler(&multiSink{stdout: os.Stdout, file: file}, &slog.HandlerOptions{Level: level})
-	return slog.New(&hubHandler{
-		base: base, hub: hub, redactor: redactor, logFile: file,
-		fileErrors: structuredLogger(os.Stdout, level, hub, redactor),
-	})
+	writer := newAsyncLogWriter(sink)
+	base := slog.NewJSONHandler(writer, &slog.HandlerOptions{Level: level})
+	handler := &hubHandler{base: base, hub: hub, redactor: redactor}
+	if file != nil {
+		handler.logFile = file
+		handler.fileErrors = structuredLogger(os.Stdout, level, hub, redactor)
+	}
+	return slog.New(handler), writer
 }
 
 type multiSink struct {

@@ -95,6 +95,7 @@ type Gateway struct {
 	// traffic on the anonymous lane and the Zen key tier leaves through it
 	// instead of the configured proxies and transports.
 	warp         *warp.Pool
+	warpClients  *warpClientCache
 	catalog      *models.ModelCatalog
 	monitor      *telemetry.Metrics
 	availability *models.AvailabilityRegistry
@@ -212,6 +213,7 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 		goNodes:         goNodes,
 		anonymous:       anonymousPool(cfg.Anonymous, transports, cooldown, anonymousBackoffFromConfig(cfg.Models.AnonymousBackoff)),
 		warp:            warpPool,
+		warpClients:     newWarpClientCache(warpClientCacheLimit, time.Duration(cfg.Performance.IdleConnTimeoutSeconds)*time.Second),
 		catalog:         catalog,
 		monitor:         monitor,
 		attemptTimeout:  attemptDeadline(cfg),

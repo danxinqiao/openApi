@@ -134,6 +134,15 @@ type exitPool struct {
 	// address; it is the brake on a prefix that keeps coming back.
 	replays map[string]int
 	savedAt time.Time
+
+	// Saves run on their own goroutine: observe is on the request path and used
+	// to marshal the whole table and fsync it while holding mu. saveCh is
+	// buffered so a request only ever signals, and a pending signal coalesces
+	// every change behind it into one write.
+	saveCh chan struct{}
+	stopCh chan struct{}
+	doneCh chan struct{}
+	closed bool
 }
 
 // exitPrefixOf returns the block an address belongs to, in canonical text form, or
@@ -172,8 +181,18 @@ func newExitPool(path string, logger *slog.Logger) *exitPool {
 		prefixes: map[string]*exitPrefix{},
 		replays:  map[string]int{},
 	}
+	if path != "" {
+		p.saveCh = make(chan struct{}, 1)
+		p.stopCh = make(chan struct{})
+		p.doneCh = make(chan struct{})
+	}
 	p.load()
+	// rollover may clear a file from yesterday; the buffered channel holds that
+	// request until the writer starts.
 	p.rollover(time.Now())
+	if path != "" {
+		go p.run()
+	}
 	return p
 }
 
@@ -264,9 +283,7 @@ func (p *exitPool) observe(ip string) bool {
 	entry.Seen++
 	p.observePrefixLocked(ip, now)
 	retired := entry.Retired
-	if !known || retired || cleared || now.Sub(p.savedAt) >= exitPoolSaveGap {
-		p.saveLocked(now)
-	}
+	p.requestSaveLocked(now, !known || retired || cleared)
 	return retired
 }
 
@@ -308,13 +325,13 @@ func (p *exitPool) retire(ip, reason string) bool {
 	}
 	p.retirePrefixLocked(ip, reason, now)
 	if entry.Retired {
-		p.saveLocked(now)
+		p.requestSaveLocked(now, true)
 		return false
 	}
 	entry.Retired = true
 	entry.RetiredAt = now
 	entry.Reason = reason
-	p.saveLocked(now)
+	p.requestSaveLocked(now, true)
 	p.logger.Warn("exit address retired", "component", "mihomo", "event", "exit_pool_retired",
 		"ipv6", ip, "reason", reason, "seen", entry.Seen, "prefix", exitPrefixOf(ip))
 	return true
@@ -416,8 +433,9 @@ func (p *exitPool) blocked(ip string, prefixAware bool) (string, bool) {
 	// A verdict from an earlier UTC day is stale by construction: the same range
 	// is handed to different devices later, so the read path rolls the pool over
 	// rather than answering with yesterday's mark.
-	if p.rolloverLocked(time.Now()) {
-		p.saveLocked(time.Now())
+	now := time.Now()
+	if p.rolloverLocked(now) {
+		p.requestSaveLocked(now, true)
 	}
 	if entry, ok := p.entries[ip]; ok && entry.Retired && !markExpired(entry.RetiredAt, time.Now()) {
 		return entry.Reason, true
@@ -511,7 +529,7 @@ func (p *exitPool) allowReplay(provider string) bool {
 		return false
 	}
 	p.replays[provider]++
-	p.saveLocked(now)
+	p.requestSaveLocked(now, true)
 	return true
 }
 
@@ -524,7 +542,7 @@ func (p *exitPool) rollover(now time.Time) {
 	if !p.rolloverLocked(now) {
 		return
 	}
-	p.saveLocked(now)
+	p.requestSaveLocked(now, true)
 }
 
 // watchDay empties the pool at every UTC day boundary. Nothing else in the
@@ -658,14 +676,51 @@ func (p *exitPool) prefixSnapshot() []exitPrefix {
 	return out
 }
 
-// saveLocked writes the pool atomically. A failed write is logged and dropped:
-// the in-memory pool keeps working, and the next write retries.
-func (p *exitPool) saveLocked(now time.Time) {
-	p.savedAt = now
-	if p.path == "" {
+// requestSaveLocked asks the writer to persist the pool. It only signals: the
+// caller holds mu and must never wait for the disk. immediate bypasses the
+// per-observation throttle for verdicts and day rollovers. A pending signal
+// already means a write is coming and will pick up this change too.
+func (p *exitPool) requestSaveLocked(now time.Time, immediate bool) {
+	if p.path == "" || p.closed || p.saveCh == nil {
 		return
 	}
-	file := exitPoolFile{Day: p.day, Entries: p.entries, Prefixes: p.prefixes, Replays: p.replays}
+	if !immediate && now.Sub(p.savedAt) < exitPoolSaveGap {
+		return
+	}
+	p.savedAt = now
+	select {
+	case p.saveCh <- struct{}{}:
+	default:
+	}
+}
+
+// run serializes the writes, so a slow disk holds one background goroutine
+// instead of every request that observes an exit address.
+func (p *exitPool) run() {
+	defer close(p.doneCh)
+	for {
+		select {
+		case <-p.stopCh:
+			p.flush()
+			return
+		case <-p.saveCh:
+			p.flush()
+		}
+	}
+}
+
+// flush copies the pool under the lock, then encodes and writes it without it.
+// The deep copy is what lets observe keep mutating the live maps while a large
+// table is being marshalled.
+func (p *exitPool) flush() {
+	p.mu.Lock()
+	if p.path == "" {
+		p.mu.Unlock()
+		return
+	}
+	file := p.fileLocked()
+	p.mu.Unlock()
+
 	body, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
 		p.logger.Warn("exit pool encode failed", "component", "mihomo",
@@ -689,4 +744,51 @@ func (p *exitPool) saveLocked(now time.Time) {
 		p.logger.Warn("exit pool replace failed", "component", "mihomo",
 			"event", "exit_pool_save_failed", "error", err)
 	}
+}
+
+// fileLocked copies the pool into the on-disk shape. The maps and every entry
+// are cloned because the writer goroutine holds the copy after mu is released.
+func (p *exitPool) fileLocked() exitPoolFile {
+	entries := make(map[string]*exitPoolEntry, len(p.entries))
+	for ip, entry := range p.entries {
+		if entry == nil {
+			continue
+		}
+		copied := *entry
+		entries[ip] = &copied
+	}
+	prefixes := make(map[string]*exitPrefix, len(p.prefixes))
+	for prefix, entry := range p.prefixes {
+		if entry == nil {
+			continue
+		}
+		copied := *entry
+		copied.IPs = append([]string(nil), entry.IPs...)
+		prefixes[prefix] = &copied
+	}
+	replays := make(map[string]int, len(p.replays))
+	for provider, count := range p.replays {
+		replays[provider] = count
+	}
+	return exitPoolFile{Day: p.day, Entries: entries, Prefixes: prefixes, Replays: replays}
+}
+
+// Close flushes the last state and stops the writer. It is called when the
+// supervisor is torn down for good, not on an operator stop.
+func (p *exitPool) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.mu.Unlock()
+	if p.stopCh == nil {
+		return
+	}
+	close(p.stopCh)
+	<-p.doneCh
 }

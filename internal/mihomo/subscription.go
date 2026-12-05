@@ -1,6 +1,7 @@
 package mihomo
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -284,50 +285,43 @@ func (s *Subscriber) refresh(ctx context.Context) error {
 			"event", "subscription_unusable", "provider", s.spec.Provider, "error", normalizeErr)
 		return normalizeErr
 	}
+	// A public subscription mixes working nodes with entries mihomo cannot
+	// load; one of those makes the provider invalid and every tunnel behind it
+	// fails. Filter the list, drop duplicates and cap the pool in one pass, and
+	// keep the previous file when nothing usable is left.
+	body, kept, dropped, truncated, cleanErr := CleanProxies(body, maxProviderNodes)
+	if cleanErr != nil {
+		s.setStatus(func(st *SubscriptionStatus) {
+			st.LastRefresh = time.Now()
+			st.LastRefreshError = cleanErr.Error()
+		})
+		s.logger.Warn("subscription kept the previous copy", "component", "mihomo",
+			"event", "subscription_unusable", "provider", s.spec.Provider, "error", cleanErr)
+		return cleanErr
+	}
 	if format == SubscriptionFormatShareLink {
 		s.logger.Info("subscription converted from share links", "component", "mihomo",
 			"event", "subscription_converted", "provider", s.spec.Provider,
-			"nodes", CountProxies(body), "dropped_links", droppedLinks)
+			"nodes", kept, "dropped_links", droppedLinks)
 	} else if droppedLinks > 0 {
 		s.logger.Warn("subscription entries dropped as unusable", "component", "mihomo",
 			"event", "subscription_sanitized", "provider", s.spec.Provider, "dropped", droppedLinks)
 	}
-	// A public subscription mixes working nodes with entries mihomo cannot
-	// load; one of those makes the provider invalid and every tunnel behind it
-	// fails. Filter the list instead of trusting it, and keep the previous file
-	// when nothing usable is left.
-	cleaned, dropped, sanitizeErr := SanitizeProxies(body)
-	if sanitizeErr != nil {
-		s.setStatus(func(st *SubscriptionStatus) {
-			st.LastRefresh = time.Now()
-			st.LastRefreshError = sanitizeErr.Error()
-		})
-		s.logger.Warn("subscription kept the previous copy", "component", "mihomo",
-			"event", "subscription_unusable", "provider", s.spec.Provider, "error", sanitizeErr)
-		return sanitizeErr
-	}
 	if dropped > 0 {
 		s.logger.Warn("subscription entries dropped as unusable", "component", "mihomo",
 			"event", "subscription_sanitized", "provider", s.spec.Provider, "dropped", dropped)
-		body = cleaned
 	}
-	// Cap the pool before it reaches mihomo: a link that publishes tens of
-	// thousands of entries would otherwise slow every health round down.
-	if capped, truncated, err := LimitProxies(body, maxProviderNodes); err != nil {
-		s.logger.Warn("subscription could not be capped", "component", "mihomo",
-			"event", "subscription_cap_failed", "provider", s.spec.Provider, "error", err)
-	} else if truncated > 0 {
+	if truncated > 0 {
 		s.logger.Warn("subscription truncated to the node cap", "component", "mihomo",
 			"event", "subscription_capped", "provider", s.spec.Provider,
 			"kept", maxProviderNodes, "dropped", truncated)
-		body = capped
 	}
 	// A document can survive normalising and sanitising and still carry no
 	// proxy at all: an empty proxies: block, a Clash file whose nodes moved to
 	// another file, a parked domain that answers with a stub. Writing that over
 	// the provider empties the pool, and every tunnel behind it loses its front
 	// node, so keep the copy that is already on disk and say why.
-	if nodes := CountProxies(body); nodes == 0 {
+	if kept == 0 {
 		emptyErr := fmt.Errorf("mihomo: subscription for %s carries no proxy node", s.spec.Provider)
 		s.setStatus(func(st *SubscriptionStatus) {
 			st.LastRefresh = time.Now()
@@ -599,7 +593,7 @@ func (s *Subscriber) fetch(ctx context.Context, target string) ([]byte, error) {
 	}
 	// A share-link list is a valid subscription too: the format is decided after
 	// the download, so only a body with nothing in it is rejected here.
-	if strings.TrimSpace(string(body)) == "" {
+	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, errors.New("subscription is empty")
 	}
 	return body, nil

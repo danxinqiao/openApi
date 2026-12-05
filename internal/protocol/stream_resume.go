@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -167,7 +166,7 @@ func addResumeUsage(previous, segment Usage) Usage {
 
 func (state *resumeStreamState) forward(frame []byte) error {
 	var data string
-	err := readSSE(bytes.NewReader(frame), func(eventName, value string) error {
+	err := parseSSEFrame(frame, func(eventName, value string) error {
 		data = value
 		if eventName != "" && eventName != "message" {
 			state.resumable = false

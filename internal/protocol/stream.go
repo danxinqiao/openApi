@@ -649,6 +649,7 @@ type streamUsageTracker struct {
 	parser   *bridgeStreamParser
 	forward  func([]byte) error
 	buffer   []byte
+	scanFrom int
 	usage    Usage
 	reported bool
 	normal   bool
@@ -678,8 +679,15 @@ func (observer *streamUsageTracker) Write(data []byte) (int, error) {
 		observer.buffer = append(observer.buffer, remaining[:count]...)
 		remaining = remaining[count:]
 		for {
-			index, width := nextSSEBoundary(observer.buffer)
+			index, width := nextSSEBoundary(observer.buffer, observer.scanFrom)
 			if index < 0 {
+				// Resume just before the end so a terminator split across
+				// chunks is still found, instead of rescanning the tail.
+				if n := len(observer.buffer) - 3; n > 0 {
+					observer.scanFrom = n
+				} else {
+					observer.scanFrom = 0
+				}
 				break
 			}
 			if index+width > maxSSEFrameBytes {
@@ -699,6 +707,7 @@ func (observer *streamUsageTracker) Write(data []byte) (int, error) {
 				}
 			}
 			observer.buffer = observer.buffer[index+width:]
+			observer.scanFrom = 0
 			if observer.normal {
 				return len(data) - len(remaining), errStreamNormalTermination
 			}
@@ -719,6 +728,7 @@ func (observer *streamUsageTracker) Finish() Usage {
 	// An unterminated final line is not an SSE frame. In particular, do not
 	// count a usage object from a response that was cut off at EOF.
 	observer.buffer = nil
+	observer.scanFrom = 0
 	return observer.usage
 }
 
@@ -729,7 +739,7 @@ func (observer *streamUsageTracker) ParseError() error { return observer.parseEr
 // consume parses one complete SSE frame and records its terminal events,
 // usage and parse error before Write decides whether the frame can be relayed.
 func (observer *streamUsageTracker) consume(frame []byte) {
-	err := readSSE(bytes.NewReader(frame), func(eventName, data string) error {
+	err := parseSSEFrame(frame, func(eventName, data string) error {
 		events, err := observer.parser.Parse(eventName, data)
 		if err != nil {
 			if observer.parseErr == nil {
@@ -759,76 +769,175 @@ func (observer *streamUsageTracker) consume(frame []byte) {
 // nextSSEBoundary finds the end of the first complete SSE frame in data: it
 // returns the index where the frame's terminator starts and the terminator's
 // width, preferring whichever of a blank line ("\n\n") or a CRLF blank line
-// ("\r\n\r\n") comes first. No complete frame yields -1.
-func nextSSEBoundary(data []byte) (int, int) {
-	lf := bytes.Index(data, []byte("\n\n"))
-	crlf := bytes.Index(data, []byte("\r\n\r\n"))
+// ("\r\n\r\n") comes first. No complete frame yields -1. from is the offset to
+// start searching at, so a caller can resume after an unsuccessful scan.
+func nextSSEBoundary(data []byte, from int) (int, int) {
+	if from < 0 {
+		from = 0
+	}
+	if from > len(data) {
+		from = len(data)
+	}
+	tail := data[from:]
+	lf := bytes.Index(tail, []byte("\n\n"))
+	crlf := bytes.Index(tail, []byte("\r\n\r\n"))
 	if lf < 0 {
 		if crlf < 0 {
 			return -1, 0
 		}
-		return crlf, 4
+		return from + crlf, 4
 	}
 	if crlf >= 0 && crlf < lf {
-		return crlf, 4
+		return from + crlf, 4
 	}
-	return lf, 2
+	return from + lf, 2
+}
+
+// parseSSEFrame parses one complete SSE frame that already ends at a blank
+// line. It is the in-memory counterpart of readSSE for the relay hot path,
+// where the frame boundary is known and allocating a reader and scanner per
+// frame would dominate. It follows readSSE's line, comment, event and data
+// handling exactly.
+func parseSSEFrame(frame []byte, handler func(eventName, data string) error) error {
+	var eventName string
+	var data strings.Builder
+	haveData := false
+	frameBytes := 0
+	flush := func() error {
+		if !haveData {
+			eventName = ""
+			return nil
+		}
+		err := handler(eventName, data.String())
+		eventName = ""
+		data.Reset()
+		haveData = false
+		return err
+	}
+	for len(frame) > 0 {
+		var line []byte
+		if index := bytes.IndexByte(frame, '\n'); index >= 0 {
+			line, frame = frame[:index], frame[index+1:]
+		} else {
+			line, frame = frame, nil
+		}
+		if n := len(line); n > 0 && line[n-1] == '\r' {
+			line = line[:n-1]
+		}
+		frameBytes += len(line) + 1
+		if frameBytes > maxSSEFrameBytes {
+			return errSSEFrameTooLarge
+		}
+		switch {
+		case len(line) == 0:
+			if err := flush(); err != nil {
+				return err
+			}
+			frameBytes = 0
+		case line[0] == ':':
+			// Comment line.
+		case bytes.HasPrefix(line, []byte("event:")):
+			eventName = string(bytes.TrimSpace(line[len("event:"):]))
+		case bytes.HasPrefix(line, []byte("data:")):
+			if haveData {
+				data.WriteByte('\n')
+			}
+			data.Write(bytes.TrimSpace(line[len("data:"):]))
+			haveData = true
+		}
+	}
+	if haveData {
+		return errSSEUnexpectedEOF
+	}
+	return nil
 }
 
 // readSSE reads a stream and calls handler once per complete SSE record, with
 // the record's event name and its data lines joined by newlines. A record ends
 // at a blank line; comment lines are skipped, and a record without any data
 // line is not delivered. A final record whose data is not terminated by a
-// blank line is an unexpected EOF rather than a complete event. Scanner
-// errors, and errors returned by handler, end the read.
+// blank line is an unexpected EOF rather than a complete event. Reader errors,
+// oversized frames, and errors returned by handler end the read.
+//
+// It reads lines through a reusable buffer instead of bufio.Scanner, which
+// would allocate a 64 KiB buffer per stream and copy every line into a string.
 func readSSE(reader io.Reader, handler func(eventName, data string) error) error {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64<<10), maxSSEFrameBytes)
+	buffered := bufio.NewReaderSize(reader, 16<<10)
+	var lineBytes []byte
 	var eventName string
-	var dataLines []string
+	var data strings.Builder
+	haveData := false
 	frameBytes := 0
 	flush := func() error {
-		if len(dataLines) == 0 {
+		if !haveData {
 			eventName = ""
 			return nil
 		}
-		err := handler(eventName, strings.Join(dataLines, "\n"))
+		err := handler(eventName, data.String())
 		eventName = ""
-		dataLines = dataLines[:0]
+		data.Reset()
+		haveData = false
 		return err
 	}
-	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
+	for {
+		lineBytes = lineBytes[:0]
+		var readErr error
+		for {
+			var part []byte
+			part, readErr = buffered.ReadSlice('\n')
+			if len(lineBytes)+len(part) > maxSSEFrameBytes {
+				return errSSEFrameTooLarge
+			}
+			lineBytes = append(lineBytes, part...)
+			if !errors.Is(readErr, bufio.ErrBufferFull) {
+				break
+			}
+		}
+		if len(lineBytes) == 0 && readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if haveData {
+					return errSSEUnexpectedEOF
+				}
+				return nil
+			}
+			return readErr
+		}
+		line := lineBytes
+		if n := len(line); n > 0 && line[n-1] == '\n' {
+			line = line[:n-1]
+		}
+		if n := len(line); n > 0 && line[n-1] == '\r' {
+			line = line[:n-1]
+		}
 		frameBytes += len(line) + 1
 		if frameBytes > maxSSEFrameBytes {
 			return errSSEFrameTooLarge
 		}
-		if line == "" {
+		switch {
+		case len(line) == 0:
 			if err := flush(); err != nil {
 				return err
 			}
 			frameBytes = 0
-			continue
+		case line[0] == ':':
+			// Comment line.
+		case bytes.HasPrefix(line, []byte("event:")):
+			eventName = string(bytes.TrimSpace(line[len("event:"):]))
+		case bytes.HasPrefix(line, []byte("data:")):
+			if haveData {
+				data.WriteByte('\n')
+			}
+			data.Write(bytes.TrimSpace(line[len("data:"):]))
+			haveData = true
 		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if strings.HasPrefix(line, "event:") {
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				if haveData {
+					return errSSEUnexpectedEOF
+				}
+				return nil
+			}
+			return readErr
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	if len(dataLines) > 0 {
-		// A blank line is the SSE record delimiter. Do not parse a final
-		// unterminated record as a complete frame; an EOF without a terminal
-		// event is handled by the caller as a truncated stream.
-		return errSSEUnexpectedEOF
-	}
-	return nil
 }

@@ -488,12 +488,22 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	}
 	next.gateway.restoreOAuthCatalog()
 	if err := next.gateway.validateModelAliases(); err != nil {
+		if current == nil || current.availability != next.availability {
+			if next.availability != nil {
+				_ = next.availability.Close()
+			}
+		}
 		if next.warpCreated && next.warpPool != nil {
 			next.warpPool.Close()
 		}
 		return ApplyResult{}, err
 	}
 	if err := normalized.Rotation.Validate(next.gateway.catalog.List()); err != nil {
+		if current == nil || current.availability != next.availability {
+			if next.availability != nil {
+				_ = next.availability.Close()
+			}
+		}
 		if next.warpCreated && next.warpPool != nil {
 			next.warpPool.Close()
 		}
@@ -502,6 +512,11 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	if persist || hadPlaintextPassword {
 		if err := config.SaveAtomic(m.configPath, normalized); err != nil {
 			next.cancel()
+			if current == nil || current.availability != next.availability {
+				if next.availability != nil {
+					_ = next.availability.Close()
+				}
+			}
 			if next.warpCreated && next.warpPool != nil {
 				next.warpPool.Close()
 			}
@@ -546,6 +561,17 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	m.warpPool, m.warpKey = next.warpPool, next.warpKey
 	if previous != nil {
 		previous.cancel()
+		if previous.availability != nil && previous.availability != next.availability {
+			// In-flight requests may still record a passive observation. Flush
+			// and stop the retired registry only after the longest request
+			// budget has passed.
+			grace := time.Duration(normalized.Retry.TimeoutSeconds) * time.Second
+			if grace <= 0 || grace > 5*time.Minute {
+				grace = 5 * time.Minute
+			}
+			retired := previous.availability
+			time.AfterFunc(grace, func() { _ = retired.Close() })
+		}
 		if previous.warpPool != nil && previous.warpPool != next.warpPool {
 			// Requests that loaded the previous runtime may still acquire a
 			// lease. Close the old pool only after the longest request budget
@@ -556,6 +582,17 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 			}
 			retired := previous.warpPool
 			time.AfterFunc(grace, retired.Close)
+		}
+		if previous.gateway != nil && previous.gateway.warpClients != nil {
+			// The retired runtime's cached WARP clients may still serve an
+			// in-flight response. Drop their idle connections only after the
+			// longest request budget has passed.
+			grace := time.Duration(normalized.Retry.TimeoutSeconds) * time.Second
+			if grace <= 0 || grace > 5*time.Minute {
+				grace = 5 * time.Minute
+			}
+			retired := previous.gateway.warpClients
+			time.AfterFunc(grace, retired.closeAll)
 		}
 	}
 	m.logger.Info("configuration applied", "component", "config", "event", "config_applied", "restart_required", result.RestartRequired, "restart_fields", result.RestartFields)
@@ -657,6 +694,15 @@ func (m *RuntimeController) Shutdown() {
 	}
 	if current := m.current.Load(); current != nil {
 		current.cancel()
+		if current.gateway != nil && current.gateway.warpClients != nil {
+			current.gateway.warpClients.closeAll()
+		}
+		if current.availability != nil {
+			_ = current.availability.Close()
+		}
+	}
+	if m.rotation != nil {
+		_ = m.rotation.Close()
 	}
 	if m.warpPool != nil {
 		m.warpPool.Close()

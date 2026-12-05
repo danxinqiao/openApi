@@ -61,7 +61,8 @@ func main() {
 	redactor.Replace(cfg)
 	logFile := telemetry.NewLogFile()
 	defer logFile.Close()
-	logger := telemetry.StructuredLogger(level, hub, redactor, logFile)
+	logger, logWriter := telemetry.StructuredLogger(level, hub, redactor, logFile)
+	defer logWriter.Close()
 	if err := logFile.Apply(cfg.LogFilePath(*configPath)); err != nil {
 		logger.Warn("log file path could not be applied; console logging continues", "component", "logging", "event", "log_file_open_failed", "error", err)
 	}
@@ -69,6 +70,7 @@ func main() {
 	manager, err := gateway.RuntimeManager(ctx, *configPath, cfg, logger, monitor, hub, redactor, level, logFile)
 	if err != nil {
 		logger.Error("failed to initialize runtime", "component", "runtime", "event", "runtime_initialization_failed", "error", err)
+		_ = logWriter.Close()
 		os.Exit(1)
 	}
 	defer manager.Shutdown()

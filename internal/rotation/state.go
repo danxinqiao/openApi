@@ -6,11 +6,13 @@ package rotation
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"opencode2api/internal/config"
@@ -69,14 +71,41 @@ type Token struct {
 	Generation   uint64
 }
 
+const (
+	// persistDebounce coalesces a burst of state changes into one write, so the
+	// request path never waits on the disk.
+	persistDebounce = 200 * time.Millisecond
+	// persistRetry is the delay before a failed background write is retried.
+	persistRetry = 5 * time.Second
+	// persistError is the operator-facing text kept in Snapshot.
+	persistError = "轮转状态写入失败，请检查磁盘空间和文件权限"
+)
+
 // Manager owns the rotation state and persists it as JSON at path, or keeps it
 // in memory only when path is empty. mu guards all state; methods ending in
-// Locked expect the caller to hold it.
+// Locked expect the caller to hold it. Persistence runs on its own goroutine,
+// so Select, Fail, Sync and Record never block on the disk.
 type Manager struct {
 	mu    sync.Mutex
 	path  string
 	state Snapshot
 	cfg   config.RotationConfig
+
+	// aliasIndex maps an alias to its group ID. It is rebuilt under mu and read
+	// without it because GroupID runs on every inference request.
+	aliasIndex atomic.Pointer[map[string]string]
+	// firstOutput mirrors state.FirstOutputSeconds for the same reason.
+	firstOutput atomic.Int64
+
+	// writeMu serializes disk writes; dirty is guarded by mu. saveCh has room
+	// for one wakeup, so a burst of changes coalesces into a single write.
+	writeMu sync.Mutex
+	saveCh  chan struct{}
+	stopCh  chan struct{}
+	doneCh  chan struct{}
+	started bool
+	closed  bool
+	dirty   bool
 }
 
 // New loads the state from path (a missing file starts empty), applies cfg and
@@ -99,8 +128,11 @@ func New(path string, cfg config.RotationConfig) (*Manager, error) {
 		return nil, fmt.Errorf("invalid rotation groups")
 	}
 	m.Configure(cfg)
-	if m.state.PersistenceError != "" {
-		return nil, fmt.Errorf("cannot persist rotation state")
+	if m.path != "" {
+		if err := m.flushNow(); err != nil {
+			return nil, fmt.Errorf("cannot persist rotation state: %w", err)
+		}
+		m.startWriter()
 	}
 	return m, nil
 }
@@ -148,7 +180,25 @@ func (m *Manager) Configure(cfg config.RotationConfig) {
 	}
 	m.cfg = cfg
 	m.state.FirstOutputSeconds = cfg.FirstOutputSeconds
+	m.firstOutput.Store(int64(cfg.FirstOutputSeconds))
+	m.rebuildAliasLocked()
 	m.saveLocked()
+}
+
+// rebuildAliasLocked refreshes the lock-free alias index. The caller holds m.mu.
+func (m *Manager) rebuildAliasLocked() {
+	index := make(map[string]string, len(m.state.Groups))
+	for _, g := range m.state.Groups {
+		if g == nil {
+			continue
+		}
+		// Keep the first match so a duplicated alias resolves like the linear
+		// scan this index replaces.
+		if _, ok := index[g.Alias]; !ok {
+			index[g.Alias] = g.ID
+		}
+	}
+	m.aliasIndex.Store(&index)
 }
 
 // Sync replaces each group's Available set with the models of available that
@@ -193,25 +243,44 @@ func (m *Manager) Sync(available map[string]bool) {
 }
 
 // GroupID returns the ID of the group served under alias, or "" when alias
-// names no group.
+// names no group. It reads the immutable alias index, so the inference path
+// takes no lock.
 func (m *Manager) GroupID(alias string) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, g := range m.state.Groups {
-		if g.Alias == alias {
-			return g.ID
-		}
+	index := m.aliasIndex.Load()
+	if index == nil {
+		return ""
 	}
-	return ""
+	return (*index)[alias]
+}
+
+// FirstOutputSeconds returns the configured first-output timeout without
+// taking the state lock.
+func (m *Manager) FirstOutputSeconds() int {
+	return int(m.firstOutput.Load())
 }
 
 // Snapshot returns a deep copy of the state.
 func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	b, _ := json.Marshal(m.state)
-	var s Snapshot
-	_ = json.Unmarshal(b, &s)
+	s := Snapshot{
+		Groups:             make([]*Group, 0, len(m.state.Groups)),
+		Attempts:           slices.Clone(m.state.Attempts),
+		PersistenceError:   m.state.PersistenceError,
+		FirstOutputSeconds: m.state.FirstOutputSeconds,
+	}
+	for _, g := range m.state.Groups {
+		if g == nil {
+			s.Groups = append(s.Groups, nil)
+			continue
+		}
+		clone := *g
+		clone.Order = slices.Clone(g.Order)
+		clone.Switches = slices.Clone(g.Switches)
+		clone.Paused = maps.Clone(g.Paused)
+		clone.Available = maps.Clone(g.Available)
+		s.Groups = append(s.Groups, &clone)
+	}
 	return s
 }
 
@@ -308,15 +377,18 @@ func (m *Manager) Fail(t Token, pause time.Duration, reason string) {
 // fails when the new state cannot be persisted.
 func (m *Manager) Manual(id, model string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	g := m.groupLocked(id)
 	if g == nil || !slices.Contains(g.Order, model) || !g.Available[model] {
+		m.mu.Unlock()
 		return fmt.Errorf("请选择该组当前可用的 Go 模型")
 	}
 	delete(g.Paused, model)
 	m.switchLocked(g, model, "管理员手动切换")
-	m.saveLocked()
-	if m.state.PersistenceError != "" {
+	m.markDirtyLocked()
+	m.mu.Unlock()
+	// An operator action is explicit, so it waits for the write instead of
+	// leaving it to the background writer.
+	if err := m.flushNow(); err != nil {
 		return fmt.Errorf("轮转状态保存失败")
 	}
 	return nil
@@ -335,38 +407,136 @@ func (m *Manager) Record(a Attempt) {
 	m.saveLocked()
 }
 
-// saveLocked persists the state when there is a path. A failed write is not
-// returned: it is kept in PersistenceError until the next successful write.
+// saveLocked marks the state dirty and wakes the background writer. It never
+// touches the disk, so it is safe on the request path. Close flushes the final
+// state.
 func (m *Manager) saveLocked() {
-	if m.path == "" {
+	m.markDirtyLocked()
+	if m.saveCh == nil {
 		return
 	}
-	m.state.PersistenceError = ""
-	if err := m.writeLocked(); err != nil {
-		m.state.PersistenceError = "轮转状态写入失败，请检查磁盘空间和文件权限"
+	select {
+	case m.saveCh <- struct{}{}:
+	default:
 	}
 }
 
-// writeLocked writes the state through a temporary file and a rename.
-func (m *Manager) writeLocked() error {
-	b, e := json.MarshalIndent(m.state, "", "  ")
-	if e != nil {
-		return e
+// markDirtyLocked records that the state must be written. The caller holds m.mu.
+func (m *Manager) markDirtyLocked() {
+	if m.path == "" || m.closed {
+		return
 	}
-	f, e := os.CreateTemp(filepath.Dir(m.path), ".rotation-*.tmp")
-	if e != nil {
-		return e
+	m.dirty = true
+}
+
+// startWriter starts the background persistence goroutine.
+func (m *Manager) startWriter() {
+	m.saveCh = make(chan struct{}, 1)
+	m.stopCh = make(chan struct{})
+	m.doneCh = make(chan struct{})
+	m.started = true
+	go m.writeLoop()
+}
+
+// writeLoop debounces changes and retries a failed write.
+func (m *Manager) writeLoop() {
+	defer close(m.doneCh)
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	for {
+		select {
+		case <-m.stopCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case <-m.saveCh:
+			if timer == nil {
+				timer = time.NewTimer(persistDebounce)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(persistDebounce)
+			}
+			timerC = timer.C
+		case <-timerC:
+			timerC = nil
+			if err := m.flushNow(); err != nil {
+				timer = time.NewTimer(persistRetry)
+				timerC = timer.C
+			}
+		}
+	}
+}
+
+// flushNow writes the current state. It serializes writers with writeMu and
+// marshals under mu only briefly, so the disk write does not block the request
+// path.
+func (m *Manager) flushNow() error {
+	if m.path == "" {
+		return nil
+	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.Lock()
+	if !m.dirty {
+		m.mu.Unlock()
+		return nil
+	}
+	m.dirty = false
+	b, err := json.MarshalIndent(m.state, "", "  ")
+	m.mu.Unlock()
+	if err == nil {
+		err = writeAtomic(m.path, b)
+	}
+	m.mu.Lock()
+	if err != nil {
+		m.dirty = true
+		m.state.PersistenceError = persistError
+	} else {
+		m.state.PersistenceError = ""
+	}
+	m.mu.Unlock()
+	return err
+}
+
+// Close stops the background writer and flushes the final state.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	started := m.started
+	m.mu.Unlock()
+	if started {
+		close(m.stopCh)
+		<-m.doneCh
+	}
+	return m.flushNow()
+}
+
+// writeAtomic writes b through a temporary file, syncs it and renames it over
+// path.
+func writeAtomic(path string, b []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".rotation-*.tmp")
+	if err != nil {
+		return err
 	}
 	defer os.Remove(f.Name())
-	if _, e = f.Write(b); e == nil {
-		e = f.Sync()
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
 	}
-	ce := f.Close()
-	if e == nil {
-		e = ce
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-	if e != nil {
-		return e
+	if err != nil {
+		return err
 	}
-	return os.Rename(f.Name(), m.path)
+	return os.Rename(f.Name(), path)
 }

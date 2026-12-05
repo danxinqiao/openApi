@@ -560,7 +560,6 @@ func NewSupervisor(opts Options, logger *slog.Logger) (*Supervisor, error) {
 		speed:              hostSpeedFactor(),
 		sessionTestSlots:   make(chan struct{}, sessionTestConcurrency),
 		egress:             map[string]Egress{},
-		exitPool:           newExitPool(filepath.Join(opts.DataDir, exitPoolFileName), logger),
 		frontCursor:        map[string]int{},
 		frontTurn:          map[string]map[string]float64{},
 		frontBans:          map[string][]time.Time{},
@@ -626,6 +625,9 @@ func NewSupervisor(opts Options, logger *slog.Logger) (*Supervisor, error) {
 		chainSub.SetLogger(logger)
 		s.chainSub = chainSub
 	}
+	// Built last so a subscriber error above cannot leave its writer goroutine
+	// running, and so an early failure can never overwrite the pool on disk.
+	s.exitPool = newExitPool(filepath.Join(opts.DataDir, exitPoolFileName), logger)
 	return s, nil
 }
 
@@ -1590,12 +1592,13 @@ func (s *Supervisor) assignFronts(tunnels []Tunnel) {
 		return
 	}
 	shardCount := s.chainShardCount(len(tunnels))
+	shards := ShardNodes(nodes, plan)
 	for i := range tunnels {
 		placement := plan[i%len(plan)]
 		tunnels[i].Region = placement.Region
 		tunnels[i].Filter = placement.Filter
 		tunnels[i].Exclude = placement.Exclude
-		if owned := ShardNodesFor(nodes, plan, i%len(plan)); len(owned) > 0 {
+		if owned := shards[i%len(plan)]; len(owned) > 0 {
 			// One disjoint slice per tunnel: two tunnels on the same region used
 			// to probe the whole bucket twice, which doubled every sweep.
 			tunnels[i].Filter = NamesFilter(owned)
@@ -1647,6 +1650,7 @@ func (s *Supervisor) assignFrontsPreserving(tunnels []Tunnel) bool {
 	if len(orphans) == 0 {
 		return false
 	}
+	shards := ShardNodes(nodes, plan)
 	cursor := 0
 	for _, i := range orphans {
 		placement := plan[cursor%len(plan)]
@@ -1666,7 +1670,7 @@ func (s *Supervisor) assignFrontsPreserving(tunnels []Tunnel) bool {
 		tunnels[i].Region = placement.Region
 		tunnels[i].Filter = placement.Filter
 		tunnels[i].Exclude = placement.Exclude
-		if owned := ShardNodesFor(nodes, plan, i%len(plan)); len(owned) > 0 {
+		if owned := shards[i%len(plan)]; len(owned) > 0 {
 			tunnels[i].Filter = NamesFilter(owned)
 			tunnels[i].Exclude = ""
 		}
@@ -1690,7 +1694,14 @@ func groupStillServes(tunnel Tunnel, names []string) bool {
 }
 
 func placementServes(placement Placement, names []string) bool {
-	return countFilterMatches(placement.Filter, placement.Exclude, names) > 0
+	// The placement already carries its compiled selector, so this avoids
+	// recompiling the region pattern for every orphan/candidate pair.
+	for _, name := range names {
+		if placementSelectsName(placement, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // countFilterMatches counts the nodes a filter/exclude pair selects. Exclude is
@@ -1819,6 +1830,9 @@ func (s *Supervisor) Stop() {
 	s.stopped = true
 	s.mu.Unlock()
 	s.stopProcess()
+	if s.exitPool != nil {
+		s.exitPool.Close()
+	}
 }
 
 // RotateAccount replaces one tunnel's WARP device, which changes its egress
@@ -3363,32 +3377,27 @@ func (s *Supervisor) prefetchSubscription(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("subscription unusable: %w", err)
 	}
+	body, kept, dropped, truncated, cleanErr := CleanProxies(normalized, maxProviderNodes)
+	if cleanErr != nil {
+		return fmt.Errorf("subscription unusable: %w", cleanErr)
+	}
 	if format == SubscriptionFormatShareLink {
 		s.logger.Info("subscription converted from share links", "helper", "prefetch",
-			"nodes", CountProxies(normalized), "dropped_links", droppedLinks)
-	}
-	body = normalized
-	cleaned, dropped, err := SanitizeProxies(body)
-	if err != nil {
-		return fmt.Errorf("subscription unusable: %w", err)
+			"nodes", kept, "dropped_links", droppedLinks)
 	}
 	if dropped > 0 {
 		s.logger.Warn("subscription entries dropped as unusable", "helper", "prefetch", "dropped", dropped)
-		body = cleaned
 	}
-	if capped, truncated, err := LimitProxies(body, maxProviderNodes); err != nil {
-		s.logger.Warn("subscription could not be capped", "helper", "prefetch", "error", err)
-	} else if truncated > 0 {
+	if truncated > 0 {
 		s.logger.Warn("subscription truncated to the node cap", "helper", "prefetch",
 			"kept", maxProviderNodes, "dropped", truncated)
-		body = capped
 	}
 	// The same rule the periodic refresh follows: a document with no proxy in it
 	// must never replace the pool on disk. The prefetch runs during a cold start
 	// and after a rebuild, so writing an empty list here would leave every tunnel
 	// in the stack without a front node even though the last usable pool is still
 	// sitting in the file.
-	if nodes := CountProxies(body); nodes == 0 {
+	if kept == 0 {
 		return fmt.Errorf("prefetched subscription carries no proxy node")
 	}
 	return os.WriteFile(filepath.Join(s.opts.DataDir, "front.yaml"), body, 0o600)

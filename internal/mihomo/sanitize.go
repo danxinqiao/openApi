@@ -92,7 +92,51 @@ func proxiesSection(lines []string) (int, int, bool) {
 	return start, end, true
 }
 
-// PruneProxies removes the named entries from a Clash provider body and leaves
+// CleanProxies applies the whole publish pipeline to one downloaded body:
+// drop entries mihomo cannot dial, drop duplicates, then keep at most maxNodes
+// entries. It parses the proxies block once; the refresh path used to split and
+// re-parse the same body in SanitizeProxies, LimitProxies and CountProxies.
+//
+// It returns the body to publish, how many usable entries it holds, how many
+// were dropped and how many were cut by the cap. A body with no proxies block
+// comes back unchanged with kept == 0, so the caller can keep the copy on disk.
+func CleanProxies(body []byte, maxNodes int) ([]byte, int, int, int, error) {
+	lines := strings.Split(string(body), "\n")
+	start, end, ok := proxiesSection(lines)
+	if !ok {
+		return body, 0, 0, 0, nil
+	}
+	blocks := splitProxyBlocks(lines[start+1 : end])
+	kept := make([][]string, 0, len(blocks))
+	dropped := 0
+	seen := make(map[string]struct{}, len(blocks))
+	for _, block := range blocks {
+		proxy, parsed := parseProxyBlock(block)
+		if !parsed {
+			dropped++
+			continue
+		}
+		if _, duplicate := seen[proxy.name]; duplicate {
+			dropped++
+			continue
+		}
+		seen[proxy.name] = struct{}{}
+		kept = append(kept, block)
+	}
+	if len(blocks) > 0 && len(kept) == 0 {
+		return nil, 0, dropped, 0, errors.New("subscription contains no usable proxy")
+	}
+	truncated := 0
+	if maxNodes > 0 && len(kept) > maxNodes {
+		truncated = len(kept) - maxNodes
+		kept = kept[:maxNodes]
+	}
+	if dropped == 0 && truncated == 0 {
+		return body, len(kept), 0, 0, nil
+	}
+	return assembleProxies(lines, start, end, kept), len(kept), dropped, truncated, nil
+}
+
 // the rest of the file untouched, so a provider can be trimmed in place without
 // re-downloading the subscription.
 //

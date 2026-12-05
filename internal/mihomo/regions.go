@@ -1,7 +1,6 @@
 package mihomo
 
 import (
-	"hash/fnv"
 	"regexp"
 	"sort"
 	"strings"
@@ -321,6 +320,27 @@ type Placement struct {
 	// selected. A positive Filter cannot express "no country".
 	Exclude string
 	Nodes   int
+
+	// filterRE and excludeRE are compiled once when the placement is built.
+	// Sharding walks every node against every placement, so compiling inside
+	// that loop turned a refresh into one regexp compile per node per tunnel.
+	filterRE  *regexp.Regexp
+	excludeRE *regexp.Regexp
+}
+
+// compile precompiles the placement's selector. An invalid pattern stays nil,
+// which both callers treat as "matches everything" so a config this code cannot
+// read never drops a node.
+func (p *Placement) compile() {
+	if p.Exclude != "" {
+		if p.excludeRE == nil {
+			p.excludeRE, _ = regexp.Compile(p.Exclude)
+		}
+		return
+	}
+	if p.Filter != "" && p.filterRE == nil {
+		p.filterRE, _ = regexp.Compile(p.Filter)
+	}
 }
 
 // frontBucket is one allocation bucket: a single region or the mixed bucket the
@@ -525,10 +545,30 @@ func bucketWeight(bucket frontBucket, delays map[string]time.Duration) float64 {
 // region bucket stop probing the same nodes: the plan holds one placement per
 // tunnel, several of which can point at the same bucket, and the nodes of that
 // bucket are dealt out among them.
+//
+// It walks the nodes once and assigns each to its owner in the same pass, which
+// is what lets a refresh reuse the compiled placement patterns.
 func ShardNodes(nodes []string, plan []Placement) [][]string {
 	shards := make([][]string, len(plan))
-	for slot := range plan {
-		shards[slot] = ShardNodesFor(nodes, plan, slot)
+	if len(plan) == 0 {
+		return shards
+	}
+	for i := range shards {
+		shards[i] = make([]string, 0, len(nodes)/len(plan)+1)
+	}
+	matches := make([]int, 0, len(plan))
+	for _, name := range nodes {
+		matches = matches[:0]
+		for i := range plan {
+			if placementSelectsName(plan[i], name) {
+				matches = append(matches, i)
+			}
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		slot := matches[int(nodeHash(name))%len(matches)]
+		shards[slot] = append(shards[slot], name)
 	}
 	return shards
 }
@@ -545,8 +585,8 @@ func ShardNodesFor(nodes []string, plan []Placement, slot int) []string {
 	owned := make([]string, 0, len(nodes)/len(plan)+1)
 	for _, name := range nodes {
 		matches := make([]int, 0, len(plan))
-		for i, placement := range plan {
-			if placementSelectsName(placement, name) {
+		for i := range plan {
+			if placementSelectsName(plan[i], name) {
 				matches = append(matches, i)
 			}
 		}
@@ -561,19 +601,30 @@ func ShardNodesFor(nodes []string, plan []Placement, slot int) []string {
 	return owned
 }
 
-// nodeHash is the stable per-node index used to pick its owning tunnel.
+// nodeHash is the stable per-node index used to pick its owning tunnel, inlined
+// so sharding does not allocate a hash.Hash32 per node.
 func nodeHash(name string) uint32 {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(name))
-	return hash.Sum32()
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	hash := uint32(offset32)
+	for i := 0; i < len(name); i++ {
+		hash ^= uint32(name[i])
+		hash *= prime32
+	}
+	return hash
 }
 
 // placementSelectsName reports whether one node belongs to a placement, using
 // the same filter/exclude semantics mihomo applies.
 func placementSelectsName(placement Placement, name string) bool {
 	if placement.Exclude != "" {
-		pattern, err := regexp.Compile(placement.Exclude)
-		if err != nil {
+		pattern := placement.excludeRE
+		if pattern == nil {
+			pattern, _ = regexp.Compile(placement.Exclude)
+		}
+		if pattern == nil {
 			return true
 		}
 		return !pattern.MatchString(name)
@@ -581,8 +632,11 @@ func placementSelectsName(placement Placement, name string) bool {
 	if placement.Filter == "" {
 		return false
 	}
-	pattern, err := regexp.Compile(placement.Filter)
-	if err != nil {
+	pattern := placement.filterRE
+	if pattern == nil {
+		pattern, _ = regexp.Compile(placement.Filter)
+	}
+	if pattern == nil {
 		return true
 	}
 	return pattern.MatchString(name)
@@ -662,9 +716,12 @@ func sortBuckets(buckets []frontBucket) {
 	})
 }
 
-// placement renders a bucket as the value a tunnel carries.
+// placement renders a bucket as the value a tunnel carries. The selector is
+// compiled here, once per bucket, rather than inside the sharding loop.
 func (b frontBucket) placement() Placement {
-	return Placement{Region: newRegion(b.code), Filter: b.filter, Exclude: b.exclude, Nodes: b.nodes}
+	placement := Placement{Region: newRegion(b.code), Filter: b.filter, Exclude: b.exclude, Nodes: b.nodes}
+	placement.compile()
+	return placement
 }
 
 // combineFilters merges region filters into one alternation, so a mixed bucket

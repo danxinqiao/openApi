@@ -148,9 +148,6 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 				}
 			}
 			g.rotation.Record(rotation.Attempt{Request: ids.Request, Alias: alias, Model: token.Model, Number: total, Outcome: outcome})
-			if state := g.rotation.Snapshot(); state.PersistenceError != "" {
-				g.logger.Error("rotation state persistence failed", "component", "rotation", "event", "rotation_persistence_failed")
-			}
 			g.logger.Info("model rotation attempt", "component", "rotation", "event", "rotation_attempt", "request_id", ids.Request, "alias", alias, "model", token.Model, "attempt", total, "reason", outcome)
 			if canceled {
 				return
@@ -218,7 +215,7 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 	result := groupAttempt{reason: "upstream_error", pause: 60 * time.Second}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	seconds := g.rotation.Snapshot().FirstOutputSeconds
+	seconds := g.rotation.FirstOutputSeconds()
 	timer := time.AfterFunc(time.Duration(seconds)*time.Second, cancel)
 	defer timer.Stop()
 	copyPayload := make(map[string]any, len(payload))

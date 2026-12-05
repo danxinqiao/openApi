@@ -45,6 +45,14 @@ type Availability struct {
 	EffortCheckedAt time.Time   `json:"effort_checked_at,omitempty"`
 }
 
+const (
+	// availabilityDebounce coalesces passive observations into one write, so a
+	// request never waits on the disk.
+	availabilityDebounce = 200 * time.Millisecond
+	// availabilityRetry is the delay before a failed background write is retried.
+	availabilityRetry = 5 * time.Second
+)
+
 // AvailabilityRegistry tracks which free models the background probes found
 // available and which ones an operator put under manual control. It is
 // persisted as JSON at path, or kept in memory only when path is empty.
@@ -52,6 +60,16 @@ type AvailabilityRegistry struct {
 	mu    sync.RWMutex
 	path  string
 	items map[string]Availability
+
+	// writeMu serializes disk writes; dirty is guarded by mu. saveCh has room
+	// for one wakeup, so a burst of passive observations coalesces.
+	writeMu sync.Mutex
+	saveCh  chan struct{}
+	stopCh  chan struct{}
+	doneCh  chan struct{}
+	started bool
+	closed  bool
+	dirty   bool
 }
 
 // AvailabilityStore loads the registry from path. A missing file starts an
@@ -90,6 +108,9 @@ func AvailabilityStore(path string) (*AvailabilityRegistry, error) {
 			s.items[model] = item
 		}
 	}
+	if path != "" {
+		s.startWriter()
+	}
 	return s, nil
 }
 
@@ -112,10 +133,10 @@ func (s *AvailabilityRegistry) Disabled(model string) bool { return s.Get(model)
 // previous record is restored when it cannot be persisted.
 func (s *AvailabilityRegistry) SetManual(model string, manual bool, now time.Time) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	item, existed := s.items[model]
 	// Retried requests must not erase disable evidence or reset the schedule.
 	if item.Manual == manual {
+		s.mu.Unlock()
 		return nil
 	}
 	previous := item
@@ -132,12 +153,17 @@ func (s *AvailabilityRegistry) SetManual(model string, manual bool, now time.Tim
 		item.NextCheck = time.Time{}
 	}
 	s.items[model] = item
-	if err := s.saveLocked(); err != nil {
+	s.markDirtyLocked()
+	s.mu.Unlock()
+	// An operator action is explicit, so it waits for the write.
+	if err := s.flushNow(); err != nil {
+		s.mu.Lock()
 		if existed {
 			s.items[model] = previous
 		} else {
 			delete(s.items, model)
 		}
+		s.mu.Unlock()
 		return err
 	}
 	return nil
@@ -156,7 +182,6 @@ func (s *AvailabilityRegistry) Restore(model string, now time.Time) error {
 // scheduled backoff. Manually controlled records are left untouched.
 func (s *AvailabilityRegistry) ScheduleSweep() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for model, item := range s.items {
 		if item.Manual {
 			continue
@@ -164,7 +189,9 @@ func (s *AvailabilityRegistry) ScheduleSweep() error {
 		item.NextCheck = time.Time{}
 		s.items[model] = item
 	}
-	return s.saveLocked()
+	s.markDirtyLocked()
+	s.mu.Unlock()
+	return s.flushNow()
 }
 
 // Record stores the result of an automatic probe that started when the record
@@ -176,14 +203,15 @@ func (s *AvailabilityRegistry) ScheduleSweep() error {
 // level when effort.Reset is set.
 func (s *AvailabilityRegistry) Record(model string, generation uint64, success bool, reason, channel string, now time.Time, effort EffortProbe) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	item := s.items[model]
 	if item.Generation != generation {
+		s.mu.Unlock()
 		return nil
 	}
 	// Manual control freezes the record: automatic probes must never
 	// overwrite a manually_enabled state (neither Disabled nor Reason).
 	if item.Manual {
+		s.mu.Unlock()
 		return nil
 	}
 	item.Model = model
@@ -203,7 +231,9 @@ func (s *AvailabilityRegistry) Record(model string, generation uint64, success b
 			item.NextCheck = now.Add(FailedModelCheckInterval)
 		}
 		s.items[model] = item
-		return s.saveLocked()
+		s.markDirtyLocked()
+		s.mu.Unlock()
+		return s.flushNow()
 	}
 	item.CheckedAt, item.Reason, item.Channel = now, reason, channel
 	item.ProbeVersion = 1
@@ -218,7 +248,9 @@ func (s *AvailabilityRegistry) Record(model string, generation uint64, success b
 	}
 	item.NextCheck = now.Add(interval)
 	s.items[model] = item
-	return s.saveLocked()
+	s.markDirtyLocked()
+	s.mu.Unlock()
+	return s.flushNow()
 }
 
 // RecordPassiveObservation updates model availability based on real user traffic.
@@ -229,11 +261,12 @@ func (s *AvailabilityRegistry) Record(model string, generation uint64, success b
 // can mark a model as disabled.
 func (s *AvailabilityRegistry) RecordPassiveObservation(model string, success bool, status int, body string, channel string, now time.Time) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	item := s.items[model]
-	if item.Manual {
+	previous := s.items[model]
+	if previous.Manual {
+		s.mu.Unlock()
 		return nil
 	}
+	item := previous
 	item.Model = model
 	item.ProbeVersion = 1
 	item.CheckedAt = now
@@ -248,7 +281,15 @@ func (s *AvailabilityRegistry) RecordPassiveObservation(model string, success bo
 		item.NextCheck = now.Add(FailedModelCheckInterval)
 	}
 	s.items[model] = item
-	return s.saveLocked()
+	// A stream of successful requests must not rewrite the file each time.
+	// Only a change of the persisted verdict is worth a background write; the
+	// in-memory timestamp still moves so the scheduler sees it.
+	material := item.Disabled != previous.Disabled || item.Reason != previous.Reason || item.Channel != previous.Channel || previous.CheckedAt.IsZero()
+	if material {
+		s.saveAsyncLocked()
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // IsModelUnavailableReason reports whether status and response body contain authoritative
@@ -270,16 +311,120 @@ func IsModelUnavailableReason(status int, body string) bool {
 	return false
 }
 
-// It is a no-op without a path. The caller holds s.mu for writing.
-func (s *AvailabilityRegistry) saveLocked() error {
+// markDirtyLocked records that the registry must be written. The caller holds
+// s.mu for writing.
+func (s *AvailabilityRegistry) markDirtyLocked() {
+	if s.path == "" || s.closed {
+		return
+	}
+	s.dirty = true
+}
+
+// saveAsyncLocked marks the registry dirty and wakes the background writer.
+// The caller holds s.mu for writing.
+func (s *AvailabilityRegistry) saveAsyncLocked() {
+	s.markDirtyLocked()
+	if s.saveCh == nil {
+		return
+	}
+	select {
+	case s.saveCh <- struct{}{}:
+	default:
+	}
+}
+
+// startWriter starts the background persistence goroutine.
+func (s *AvailabilityRegistry) startWriter() {
+	s.saveCh = make(chan struct{}, 1)
+	s.stopCh = make(chan struct{})
+	s.doneCh = make(chan struct{})
+	s.started = true
+	go s.writeLoop()
+}
+
+// writeLoop debounces changes and retries a failed write.
+func (s *AvailabilityRegistry) writeLoop() {
+	defer close(s.doneCh)
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	for {
+		select {
+		case <-s.stopCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case <-s.saveCh:
+			if timer == nil {
+				timer = time.NewTimer(availabilityDebounce)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(availabilityDebounce)
+			}
+			timerC = timer.C
+		case <-timerC:
+			timerC = nil
+			if err := s.flushNow(); err != nil {
+				timer = time.NewTimer(availabilityRetry)
+				timerC = timer.C
+			}
+		}
+	}
+}
+
+// flushNow writes the registry. It serializes writers with writeMu and
+// marshals under mu only briefly, so the disk write does not block readers.
+func (s *AvailabilityRegistry) flushNow() error {
 	if s.path == "" {
 		return nil
 	}
-	b, err := json.MarshalIndent(s.items, "", "  ")
-	if err != nil {
-		return err
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	if !s.dirty {
+		s.mu.Unlock()
+		return nil
 	}
-	f, err := os.CreateTemp(filepath.Dir(s.path), ".availability-*.tmp")
+	s.dirty = false
+	b, err := json.MarshalIndent(s.items, "", "  ")
+	s.mu.Unlock()
+	if err == nil {
+		err = writeAvailability(s.path, b)
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+	}
+	return err
+}
+
+// Close stops the background writer and flushes the final state.
+func (s *AvailabilityRegistry) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	started := s.started
+	s.mu.Unlock()
+	if started {
+		close(s.stopCh)
+		<-s.doneCh
+	}
+	return s.flushNow()
+}
+
+// writeAvailability writes b through a temporary file, syncs it and renames it
+// over path.
+func writeAvailability(path string, b []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".availability-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -293,5 +438,5 @@ func (s *AvailabilityRegistry) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), s.path)
+	return os.Rename(f.Name(), path)
 }

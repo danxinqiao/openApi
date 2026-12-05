@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"bufio"
+	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
@@ -110,19 +111,21 @@ type bunConn struct {
 }
 
 // RoundTrip sends req and returns the response headers; the body is read
-// straight off the connection. The request body is read fully before
-// anything is sent. Header names and values must be valid HTTP fields. Once
-// the request context ends, the error is its cause, as with http.Transport.
+// straight off the connection. The request body is streamed once its length is
+// known, so a prepared []byte body is not copied again. Header names and values
+// must be valid HTTP fields. Once the request context ends, the error is its
+// cause, as with http.Transport.
 func (t *BunTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	body, err := readRequestBody(req)
-	if err != nil {
-		return nil, err
-	}
 	u := req.URL
 	if u == nil || u.Host == "" || u.Scheme != "https" && u.Scheme != "http" {
 		return nil, fmt.Errorf("bun transport: unsupported request URL %q", u)
 	}
-	head, decompress, err := bunRequestHead(req, body)
+	body, err := prepareRequestBody(req)
+	if err != nil {
+		return nil, err
+	}
+	defer body.close()
+	head, decompress, err := bunRequestHead(req, body.length, body.has)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +148,15 @@ func (t *BunTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if trace != nil && trace.GotConn != nil {
 			trace.GotConn(info)
 		}
-		resp, dropped, err := t.exchange(ctx, c, req, head, body, decompress, trace)
+		reader, err := body.reader()
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
+		resp, dropped, err := t.exchange(ctx, c, req, head, reader, decompress, trace)
+		if reader != nil {
+			_ = reader.Close()
+		}
 		if err == nil {
 			return resp, nil
 		}
@@ -156,8 +167,63 @@ func (t *BunTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 }
 
-func bunReplayable(req *http.Request, body []byte) bool {
-	if body != nil && req.GetBody == nil {
+// bunRequestBody tracks the request body across an optional replay. A body of
+// known positive length is streamed from req.Body; an unknown or zero length is
+// buffered once so the request can still carry an accurate Content-Length.
+type bunRequestBody struct {
+	length int64
+	has    bool
+	first  io.ReadCloser
+	get    func() (io.ReadCloser, error)
+}
+
+func prepareRequestBody(req *http.Request) (*bunRequestBody, error) {
+	body := &bunRequestBody{length: req.ContentLength, get: req.GetBody}
+	if req.Body == nil || req.Body == http.NoBody {
+		return body, nil
+	}
+	body.has = true
+	if req.ContentLength > 0 {
+		body.first = req.Body
+		return body, nil
+	}
+	data, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	body.length = int64(len(data))
+	body.get = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	return body, nil
+}
+
+func (b *bunRequestBody) reader() (io.ReadCloser, error) {
+	if !b.has {
+		return nil, nil
+	}
+	if b.first != nil {
+		reader := b.first
+		b.first = nil
+		return reader, nil
+	}
+	if b.get != nil {
+		return b.get()
+	}
+	return nil, errors.New("bun transport: request body is not replayable")
+}
+
+// close releases a body that was never handed to reader.
+func (b *bunRequestBody) close() {
+	if b.first != nil {
+		_ = b.first.Close()
+		b.first = nil
+	}
+}
+
+func bunReplayable(req *http.Request, body *bunRequestBody) bool {
+	if body.has && body.get == nil {
 		return false
 	}
 	switch req.Method {
@@ -167,16 +233,6 @@ func bunReplayable(req *http.Request, body []byte) bool {
 	// A lost response does not prove that the server ignored a POST. Require
 	// the caller to opt into duplicate suppression before replaying one.
 	return req.Header.Get("Idempotency-Key") != "" || req.Header.Get("X-Idempotency-Key") != ""
-}
-
-// readRequestBody reads and closes the body of req. It returns nil for a
-// request without a body and a non-nil, possibly empty slice otherwise.
-func readRequestBody(req *http.Request) ([]byte, error) {
-	if req.Body == nil || req.Body == http.NoBody {
-		return nil, nil
-	}
-	defer req.Body.Close()
-	return io.ReadAll(req.Body)
 }
 
 // bunContextError returns the cause of ctx once it has ended, and err
@@ -209,7 +265,7 @@ func (t *BunTransport) getConn(ctx context.Context, scheme, key, addr, serverNam
 // the response body owns c; on failure c is closed, and dropped reports
 // whether the server dropped the connection before the first response byte,
 // which a reused connection may retry.
-func (t *BunTransport) exchange(ctx context.Context, c *bunConn, req *http.Request, head, body []byte, decompress bool, trace *httptrace.ClientTrace) (*http.Response, bool, error) {
+func (t *BunTransport) exchange(ctx context.Context, c *bunConn, req *http.Request, head []byte, body io.Reader, decompress bool, trace *httptrace.ClientTrace) (*http.Response, bool, error) {
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	fail := func(err error, dropped bool) (*http.Response, bool, error) {
 		stop()
@@ -221,8 +277,8 @@ func (t *BunTransport) exchange(ctx context.Context, c *bunConn, req *http.Reque
 		return nil, dropped, err
 	}
 	_, err := c.bw.Write(head)
-	if err == nil {
-		_, err = c.bw.Write(body)
+	if err == nil && body != nil {
+		_, err = io.Copy(c.bw, body)
 	}
 	if err == nil {
 		err = c.bw.Flush()
@@ -543,7 +599,7 @@ var bunCommonHeaders = []string{
 // Content-Length and Transfer-Encoding belong to the transport, so caller
 // values for them are ignored. decompress reports whether the transport added
 // Accept-Encoding and so decodes the response.
-func bunRequestHead(req *http.Request, body []byte) ([]byte, bool, error) {
+func bunRequestHead(req *http.Request, bodyLength int64, hasBody bool) ([]byte, bool, error) {
 	values := make(map[string]string, len(req.Header))
 	for name, list := range req.Header {
 		for _, value := range list {
@@ -595,8 +651,8 @@ func bunRequestHead(req *http.Request, body []byte) ([]byte, bool, error) {
 	wroteLength := false
 	for _, name := range bunCommonHeaders {
 		lower := strings.ToLower(name)
-		if lower == "content-length" && body != nil {
-			head.WriteString(name + ": " + strconv.Itoa(len(body)) + "\r\n")
+		if lower == "content-length" && hasBody {
+			head.WriteString(name + ": " + strconv.FormatInt(bodyLength, 10) + "\r\n")
 			delete(values, lower)
 			wroteLength = true
 			continue
@@ -626,8 +682,8 @@ func bunRequestHead(req *http.Request, body []byte) ([]byte, bool, error) {
 	if !hasEncoding {
 		head.WriteString("Accept-Encoding: gzip, deflate, br, zstd\r\n")
 	}
-	if body != nil && !wroteLength {
-		head.WriteString("Content-Length: " + strconv.Itoa(len(body)) + "\r\n")
+	if hasBody && !wroteLength {
+		head.WriteString("Content-Length: " + strconv.FormatInt(bodyLength, 10) + "\r\n")
 	}
 	head.WriteString("\r\n")
 	return []byte(head.String()), !hasEncoding, nil
