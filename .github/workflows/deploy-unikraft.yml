@@ -45,7 +45,7 @@ jobs:
       - name: Build and push minimal image
         if: steps.config.outputs.configured == 'true'
         run: |
-          unikraft build . --arch x86_64 --metro "$UKC_METRO" \
+          unikraft build . --arch x86_64 \
             --build-arg "VERSION=${GITHUB_SHA}" \
             --output "${UKC_ORG}/opencode2api:${GITHUB_SHA::7}"
 
@@ -55,6 +55,6 @@ jobs:
       - name: Build and push mihomo image
         if: steps.config.outputs.configured == 'true'
         run: |
-          unikraft build ./Dockerfile.mihomo --arch x86_64 --metro "$UKC_METRO" \
+          unikraft build ./Dockerfile.mihomo --arch x86_64 \
             --build-arg "VERSION=${GITHUB_SHA}" \
             --output "${UKC_ORG}/opencode2api:mihomo-${GITHUB_SHA::7}"
