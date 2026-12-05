@@ -60,7 +60,167 @@ function renderChecklist() {
   });
 }
 
+// WARP exits. Rendered before the summary panels because while the pool is
+// rebuilding it is the only view that answers "is there a route right now?".
+function renderTunnels(mihomo) {
+  const warpSection = $("#warp-egress-section");
+  if (warpSection) warpSection.classList.toggle("hidden", !mihomo);
+  const warp = $("#warp-egress-table");
+  const summary = $("#warp-pool-summary");
+  if (!warp) return;
+  warp.replaceChildren();
+  if (!mihomo) {
+    if (summary) summary.textContent = "";
+    return;
+  }
+  // The pool is 3x the tunnel setting: one request slot per tunnel plus two
+  // standby slots holding a warm device for it. Listing only the request slots
+  // made the table look like the whole pool and hid the warm devices that make a
+  // rate-limited slot recover in about a second, so both roles are shown.
+  const pool = (mihomo.pool && mihomo.pool.length ? mihomo.pool : mihomo.egress) || [];
+  const index = (provider) => {
+    const match = /(\d+)$/.exec(provider || "");
+    return match ? Number(match[1]) : 0;
+  };
+  const usable = (tunnel) =>
+    tunnel.status ? tunnel.status === "ready" : !!tunnel.ip && !tunnel.error && !tunnel.blocked;
+  const sorted = pool.slice().sort((a, b) => {
+    if (!!a.standby !== !!b.standby) return a.standby ? 1 : -1;
+    if (usable(a) !== usable(b)) return usable(a) ? -1 : 1;
+    return index(a.provider) - index(b.provider);
+  });
+  const statusWord = (tunnel) => {
+    switch (tunnel.status) {
+      case "ready":
+        return { cls: "ok", text: t("可用", "overview.warp.live") };
+      case "rate_limited":
+        return { cls: "bad", text: t("限流中", "overview.warp.limited") };
+      case "dead":
+        return { cls: "bad", text: t("不可用", "overview.warp.unavailable") };
+      case "probing":
+        return { cls: "warn", text: t("探测中", "overview.warp.probing") };
+      case "creating":
+        return { cls: "warn", text: t("创建中", "overview.warp.creating") };
+      default:
+        return null;
+    }
+  };
+  const request = sorted.filter((tunnel) => !tunnel.standby);
+  const standby = sorted.filter((tunnel) => tunnel.standby);
+  const want = Number(mihomo.request_want) || 0;
+  const missing = Math.max(0, want - request.length);
+  if (summary) {
+    const base = t(
+      `请求池 ${request.filter(usable).length}/${want || request.length} 可用 · 备用池 ${standby.filter(usable).length}/${standby.length} 就绪`,
+      "overview.warp.summary",
+      request.filter(usable).length,
+      want || request.length,
+      standby.filter(usable).length,
+      standby.length,
+    );
+    summary.textContent = missing
+      ? `${base} · ${t(`缺位 ${missing}（等备用池）`, "overview.warp.starved", missing)}`
+      : base;
+  }
+  // The 429 verdict table, next to the pool it explains: a pool that keeps
+  // rebuilding is usually the upstream limiting addresses, and the counts are
+  // what tells the two apart.
+  const exits = $("#warp-exit-summary");
+  if (exits) {
+    const verdicts = mihomo.exit_pool || {};
+    const limit = Number(verdicts.limit) || 5;
+    exits.textContent = t(
+      `出口 IP 池：${verdicts.addresses || 0} 个地址（可用 ${verdicts.active || 0} · 已限流 ${verdicts.retired || 0}）· /64 段 ${verdicts.prefixes || 0}（已封锁 ${verdicts.condemned || 0}）· 每段需 ${limit} 个不同 IP 命中 429 才封锁，累计打击 ${verdicts.strikes || 0} 次`,
+      "overview.warp.exitPool",
+      verdicts.addresses || 0,
+      verdicts.active || 0,
+      verdicts.retired || 0,
+      verdicts.prefixes || 0,
+      verdicts.condemned || 0,
+      limit,
+      verdicts.strikes || 0,
+    );
+    exits.classList.toggle("hidden", !verdicts.addresses && !verdicts.prefixes);
+  }
+  sorted.forEach((tunnel) => {
+    const address = tunnel.ip || t("等待探测", "state.pending");
+    const word = statusWord(tunnel);
+    const verdict =
+      word ||
+      (tunnel.blocked
+        ? {
+            cls: "bad",
+            text: t("限流中", "overview.warp.limited"),
+            title: `${t("已淘汰", "overview.warp.retired")} · ${tunnel.blocked}`,
+          }
+        : tunnel.error
+          ? { cls: "bad", text: t("不可用", "overview.warp.unavailable"), title: tunnel.error }
+          : tunnel.ip
+            ? { cls: "ok", text: t("可用", "overview.warp.live") }
+            : { cls: "warn", text: t("创建中", "overview.warp.creating") });
+    const note = tunnel.rebuilding
+      ? t("销毁中", "overview.warp.tearing")
+      : tunnel.blocked
+        ? tunnel.limit_strikes
+          ? t(`已命中${tunnel.limit_strikes}次429`, "overview.warp.strike", tunnel.limit_strikes)
+          : t("已命中2次429", "overview.warp.struck")
+        : tunnel.standby && usable(tunnel)
+          ? t("备用待命", "overview.warp.standbyWarm")
+          : "";
+    const state = el("td", { class: `status ${verdict.cls}`, title: verdict.title || "" }, [
+      el("div", { text: verdict.text }),
+      note ? el("div", { class: "muted", text: note }) : null,
+    ]);
+    const role = tunnel.standby
+      ? t("备用池", "overview.warp.poolStandby")
+      : t("请求池", "overview.warp.poolRequest");
+    warp.append(
+      el("tr", {}, [
+        el("td", {}, [
+          el("div", { text: `${tunnel.provider} → ${tunnel.listener}` }),
+          el("div", { class: "muted", text: role }),
+        ]),
+        el("td", { class: tunnel.front ? "mono" : "", text: tunnel.front || "-" }),
+        el("td", { class: `status ${tunnel.ip ? "ok" : "warn"}` }, [
+          el("div", { class: "mono", text: address }),
+        ]),
+        el("td", { text: tunnel.colo || "-" }),
+        el("td", { text: tunnel.latency_ms ? `${tunnel.latency_ms} ms` : "-" }),
+        state,
+      ]),
+    );
+  });
+  for (let i = 0; i < missing; i++) {
+    warp.append(
+      el("tr", {}, [
+        el("td", { class: "muted", text: t("缺位", "overview.warp.slotMissing") }),
+        el("td", { text: "-" }),
+        el("td", { text: "-" }),
+        el("td", { text: "-" }),
+        el("td", { text: "-" }),
+        el("td", { class: "status warn", text: t("等备用池补位", "overview.warp.slotWaiting") }),
+      ]),
+    );
+  }
+  if (!warp.children.length) emptyRow(warp, 6);
+}
+
 function renderResources(resources) {
+  const mihomoMode =
+    !!resources.mihomo &&
+    ((resources.mihomo.request_want || 0) > 0 || (resources.mihomo.egress || []).length > 0);
+  const title = $("#overview-proxy-title");
+  const caption = $("#overview-proxy-caption");
+  if (mihomoMode) {
+    title.textContent = t("mihomo 隧道节点", "overview.mihomo.title");
+    caption.textContent = t(
+      "这些 socks5h 地址是 mihomo 的本地监听器；配置里的 Proxy 列表在 mihomo 模式下不生效。",
+      "overview.mihomo.caption",
+    );
+  } else {
+    title.textContent = t("Proxy 节点", "overview.proxy.title");
+    caption.textContent = t("这些是配置的代理节点。", "overview.proxy.caption");
+  }
   const proxies = $("#proxy-table");
   proxies.replaceChildren();
   (resources.proxies || []).forEach((proxy) => {
@@ -93,26 +253,6 @@ function renderResources(resources) {
         el("td", {
           text: `${warp.active}/${warp.size} · ${(warp.egress || []).join(", ") || "-"}`,
         }),
-      ]),
-    );
-  }
-  const mihomo = resources.mihomo;
-  if (mihomo?.request_want || (mihomo?.egress || []).length) {
-    // mihomo is an egress stack, not a bound node: show it beside the proxies
-    // so the exits that carry traffic are visible without pretending it is one.
-    const request = mihomo.request_pool || 0;
-    const want = mihomo.request_want || 0;
-    const exits = (mihomo.egress || [])
-      .map((tunnel) => tunnel.ip || tunnel.ipv6)
-      .filter(Boolean);
-    proxies.append(
-      el("tr", {}, [
-        el("td", { text: `mihomo · ${request}/${want}` }),
-        el("td", {
-          class: `status ${request > 0 ? "ok" : "bad"}`,
-          text: request > 0 ? t("正常", "state.healthy") : t("不可用", "state.unavailable"),
-        }),
-        el("td", { text: exits.join(", ") || "-" }),
       ]),
     );
   }
@@ -253,8 +393,12 @@ function renderUsage(monitor) {
 }
 
 function render() {
-  renderChecklist();
   const monitor = store.get("monitor");
+  // Tunnels first, and from whatever the latest payload holds: a half-populated
+  // monitor still has a usable pool table, and that table is what an operator
+  // opens this page for while the gateway is struggling.
+  renderTunnels(monitor && monitor.resources ? monitor.resources.mihomo : undefined);
+  renderChecklist();
   if (!monitor) return;
   renderSummary(monitor);
   renderUsage(monitor);

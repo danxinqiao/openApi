@@ -95,6 +95,7 @@ func (m *RuntimeController) RequestAvailabilitySweep() {
 	if err := r.availability.ScheduleSweep(); err != nil {
 		m.logger.Warn("model availability sweep could not be scheduled", "error", err)
 	}
+	m.availabilityForce.Store(true)
 	select {
 	case m.availabilitySweep <- struct{}{}:
 	default:
@@ -106,9 +107,12 @@ func (m *RuntimeController) RequestAvailabilitySweep() {
 // runtime that ran the probe is still current.
 // When models.active_probes is false, automatic synthetic inference probes are skipped
 // to eliminate quota waste, relying entirely on passive telemetry from live requests.
+// An operator-requested sweep (the availability page's refresh) is explicit and
+// still runs, so the button keeps its promise even with automatic probing off.
 func (m *RuntimeController) checkFreeModels(ctx context.Context) {
+	force := m.availabilityForce.Swap(false)
 	r := m.current.Load()
-	if r == nil || !r.gateway.cfg.Models.ActiveProbes {
+	if r == nil || (!force && !r.gateway.cfg.Models.ActiveProbes) {
 		return
 	}
 	for _, item := range m.AvailabilitySnapshot() {

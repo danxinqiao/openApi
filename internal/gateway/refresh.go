@@ -302,7 +302,25 @@ func (g *Gateway) RefreshCatalog(ctx context.Context) {
 // Overlapping refresh executions within this gateway are skipped via g.refreshMu.
 func (g *Gateway) StartModelRefresh(ctx context.Context) {
 	go func() {
-		g.RefreshCatalog(ctx)
+		// With mihomo tunnels the first listing goes through listeners that are
+		// not bound until the pool is up. Refresh runs every ten minutes, so a
+		// start-up race used to leave the catalog empty (and /healthz 503) for
+		// that whole window. Wait for the tunnels, then retry a failed first
+		// refresh quickly until something lands or the attempt budget is spent.
+		if g.cfg.Mihomo.Enabled {
+			g.WaitMihomoReady(ctx, 90*time.Second)
+		}
+		for attempt := 0; attempt < 8; attempt++ {
+			g.RefreshCatalog(ctx)
+			if ctx.Err() != nil || len(g.catalog.List()) > 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+			}
+		}
 		ticker := time.NewTicker(time.Duration(g.cfg.Models.RefreshSeconds) * time.Second)
 		defer ticker.Stop()
 		for {

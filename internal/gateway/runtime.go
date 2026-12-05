@@ -78,6 +78,10 @@ type RuntimeController struct {
 	// availabilitySweep wakes the probe loop ahead of its minute tick; the
 	// capacity-one buffer coalesces requests while a sweep is in flight.
 	availabilitySweep chan struct{}
+	// availabilityForce distinguishes an operator-requested sweep from the
+	// automatic tick: the manual button must probe even when active_probes is
+	// off, while the tick keeps honoring that quota-saving setting.
+	availabilityForce atomic.Bool
 	// warpPool is the pool shared by successive runtimes when the WARP size
 	// and stack are unchanged. warpKey is the identity used for that reuse.
 	warpPool *warp.Pool
@@ -323,12 +327,6 @@ func (m *RuntimeController) start(runtime *gatewayRuntime) {
 		cancel()
 	}
 	runtime.gateway.StartMihomoTunnels(runtimeCtx)
-	// With mihomo tunnels the catalog refresh must wait for the listeners: its
-	// first request goes through a tunnel that is not bound until the pool comes
-	// up, and a failed refresh would cache an incomplete catalog.
-	if runtime.config.Mihomo.Enabled {
-		go runtime.gateway.WaitMihomoReady(runtimeCtx, 40*time.Second)
-	}
 	runtime.gateway.StartProxyHealthChecks(runtimeCtx)
 	runtime.gateway.StartModelRefresh(runtimeCtx)
 }

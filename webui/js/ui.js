@@ -213,6 +213,14 @@ export function bindTabs(page, onSwitch) {
     for (const panel of panels) panel.classList.toggle("hidden", panel.dataset.panel !== id);
     onSwitch?.(id);
   };
-  for (const button of buttons) button.addEventListener("click", () => activate(button.dataset.tab));
+  for (const button of buttons) {
+    button.addEventListener("click", (event) => {
+      // Tab strips can live inside a form (the config center does), where a
+      // button without an explicit type submits it. Switching a tab must never
+      // save and apply the whole configuration.
+      event.preventDefault();
+      activate(button.dataset.tab);
+    });
+  }
   return { activate };
 }

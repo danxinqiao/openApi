@@ -129,11 +129,39 @@
                   <div class="metric-note" data-i18n="overview.concurrent">当前并发</div>
                 </div>
               </div>
+              <section class="section hidden" id="warp-egress-section">
+                <div class="section-head">
+                  <div>
+                    <h2 class="section-title" data-i18n="overview.warp.title">WARP 出口</h2>
+                    <p class="section-caption" data-i18n="overview.warp.caption">
+                      每条 mihomo 隧道的公网出口地址与地区，由网关经该隧道的监听读取 Cloudflare trace 得到；启用 mihomo 隧道后所有请求都从这里出去。
+                    </p>
+                    <p class="section-caption muted" id="warp-pool-summary"></p>
+                    <p class="section-caption muted" id="warp-exit-summary"></p>
+                  </div>
+                </div>
+                <div class="table-wrap">
+                  <table class="table">
+                    <thead>
+                      <tr>
+                        <th data-i18n="overview.warp.col.tunnel">隧道</th>
+                        <th data-i18n="overview.warp.col.front">前置节点主机</th>
+                        <th data-i18n="overview.warp.col.ip">出口 IPv6（对外）</th>
+                        <th data-i18n="overview.warp.col.region">地区</th>
+                        <th data-i18n="overview.warp.col.latency">延迟</th>
+                        <th data-i18n="overview.warp.col.state">出口池状态</th>
+                      </tr>
+                    </thead>
+                    <tbody id="warp-egress-table"></tbody>
+                  </table>
+                </div>
+              </section>
               <div class="split">
                 <section class="section">
                   <div class="section-head">
                     <div>
-                      <h2 class="section-title" data-i18n="overview.proxy.title">Proxy 节点</h2>
+                      <h2 id="overview-proxy-title" class="section-title">Proxy 节点</h2>
+                      <p id="overview-proxy-caption" class="section-caption"></p>
                     </div>
                   </div>
                   <div class="table-wrap">
@@ -827,13 +855,13 @@
           <section id="page-config" class="page hidden">
             <form id="config-form" class="stack">
               <div class="tabs" role="tablist" aria-label="配置分区">
-                <button class="tab active" data-tab="service" role="tab" aria-selected="true" data-i18n="config.tab.service">服务</button>
-                <button class="tab" data-tab="keys" role="tab" aria-selected="false" data-i18n="config.tab.keys">密钥与匿名</button>
-                <button class="tab" data-tab="proxies" role="tab" aria-selected="false" data-i18n="config.tab.proxies">代理</button>
-                <button class="tab" data-tab="mihomo" role="tab" aria-selected="false" data-i18n="config.tab.mihomo">隧道</button>
-                <button class="tab" data-tab="upstream" role="tab" aria-selected="false" data-i18n="config.tab.upstream">上游与模型</button>
-                <button class="tab" data-tab="reasoning" role="tab" aria-selected="false" data-i18n="config.tab.reasoning">推理与性能</button>
-                <button class="tab" data-tab="logging" role="tab" aria-selected="false" data-i18n="config.tab.logging">日志</button>
+                <button type="button" class="tab active" data-tab="service" role="tab" aria-selected="true" data-i18n="config.tab.service">服务</button>
+                <button type="button" class="tab" data-tab="keys" role="tab" aria-selected="false" data-i18n="config.tab.keys">密钥与匿名</button>
+                <button type="button" class="tab" data-tab="proxies" role="tab" aria-selected="false" data-i18n="config.tab.proxies">代理</button>
+                <button type="button" class="tab" data-tab="mihomo" role="tab" aria-selected="false" data-i18n="config.tab.mihomo">隧道</button>
+                <button type="button" class="tab" data-tab="upstream" role="tab" aria-selected="false" data-i18n="config.tab.upstream">上游与模型</button>
+                <button type="button" class="tab" data-tab="reasoning" role="tab" aria-selected="false" data-i18n="config.tab.reasoning">推理与性能</button>
+                <button type="button" class="tab" data-tab="logging" role="tab" aria-selected="false" data-i18n="config.tab.logging">日志</button>
               </div>
 
               <div data-panel="service" class="stack" role="tabpanel">
