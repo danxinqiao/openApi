@@ -9,8 +9,11 @@
 !webui/**
 !deploy/
 !deploy/runtime-config.json
+!deploy/runtime-config-mihomo.json
 !config.example.json
 !docker-entrypoint.sh
 !Dockerfile
 !Dockerfile.scratch
+!Dockerfile.mihomo
+!Kraftfile
 !LICENSE

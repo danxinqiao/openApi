@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"opencode2api/internal/config"
+	"opencode2api/internal/mihomo"
 	modelcatalog "opencode2api/internal/models"
 	"opencode2api/internal/oauth"
 	"opencode2api/internal/protocol"
@@ -79,6 +82,11 @@ type RuntimeController struct {
 	// and stack are unchanged. warpKey is the identity used for that reuse.
 	warpPool *warp.Pool
 	warpKey  string
+	// hotFront and hotChain hold subscription addresses that were applied in
+	// place, i.e. without rebuilding the runtime. Config() overlays them so a
+	// later save round-trips the value the running downloader actually uses.
+	hotFront atomic.Value
+	hotChain atomic.Value
 }
 
 // EffectiveListeners are the listener settings the running process actually
@@ -308,7 +316,19 @@ func (m *RuntimeController) start(runtime *gatewayRuntime) {
 	// root, not under any request's: cancel stops catalog refresh and proxy
 	// checks while in-flight HTTP requests continue on the old pools.
 	runtimeCtx, cancel := context.WithCancel(m.root)
-	runtime.cancel = cancel
+	runtime.cancel = func() {
+		// Stop the tunnel process first: it is a child of this process, and a
+		// runtime swap must not leave a mihomo behind holding the ports.
+		runtime.gateway.StopMihomoTunnels()
+		cancel()
+	}
+	runtime.gateway.StartMihomoTunnels(runtimeCtx)
+	// With mihomo tunnels the catalog refresh must wait for the listeners: its
+	// first request goes through a tunnel that is not bound until the pool comes
+	// up, and a failed refresh would cache an incomplete catalog.
+	if runtime.config.Mihomo.Enabled {
+		go runtime.gateway.WaitMihomoReady(runtimeCtx, 40*time.Second)
+	}
 	runtime.gateway.StartProxyHealthChecks(runtimeCtx)
 	runtime.gateway.StartModelRefresh(runtimeCtx)
 }
@@ -334,6 +354,43 @@ func (m *RuntimeController) Redact(value string) string {
 	return m.redactor.String(value)
 }
 
+// RefreshMihomoSubscription forces the current runtime's subscription download.
+func (m *RuntimeController) RefreshMihomoSubscription(ctx context.Context) error {
+	runtime := m.current.Load()
+	if runtime == nil {
+		return errors.New("gateway is not running")
+	}
+	return runtime.gateway.RefreshMihomoSubscription(ctx)
+}
+
+// RestartMihomoTunnels restarts the runtime's mihomo process.
+func (m *RuntimeController) RestartMihomoTunnels(ctx context.Context) error {
+	runtime := m.current.Load()
+	if runtime == nil {
+		return errors.New("gateway is not running")
+	}
+	return runtime.gateway.RestartMihomoTunnels(ctx)
+}
+
+// StopMihomoTunnels stops the runtime's mihomo process and keeps it stopped.
+func (m *RuntimeController) StopMihomoTunnels() error {
+	runtime := m.current.Load()
+	if runtime == nil {
+		return errors.New("gateway is not running")
+	}
+	runtime.gateway.StopMihomoTunnels()
+	return nil
+}
+
+// StartMihomoRuntime starts a stopped mihomo process again.
+func (m *RuntimeController) StartMihomoRuntime(ctx context.Context) error {
+	runtime := m.current.Load()
+	if runtime == nil {
+		return errors.New("gateway is not running")
+	}
+	return runtime.gateway.StartMihomoRuntime(ctx)
+}
+
 // Config returns a copy of the configuration the current runtime was built
 // from, or the zero Config when no runtime exists.
 func (m *RuntimeController) Config() config.Config {
@@ -341,7 +398,17 @@ func (m *RuntimeController) Config() config.Config {
 	if runtime == nil {
 		return config.Config{}
 	}
-	return config.Clone(runtime.config)
+	cfg := config.Clone(runtime.config)
+	if url, ok := m.hotFront.Load().(string); ok && url != "" {
+		cfg.Mihomo.SubscriptionURL = url
+	}
+	if url, ok := m.hotChain.Load().(string); ok && url != "" {
+		if cfg.Mihomo.Chain == nil {
+			cfg.Mihomo.Chain = &config.MihomoChain{}
+		}
+		cfg.Mihomo.Chain.SubscriptionURL = url
+	}
+	return cfg
 }
 
 // RestartStatus returns the listeners the process bound at startup and the
@@ -404,6 +471,16 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	// Re-pointing a download is not a structural change: apply it in place and
+	// keep the tunnel stack running. Everything else still rebuilds.
+	if current := m.current.Load(); current != nil && subscriptionOnlyChange(current.config, normalized) {
+		if result, hotErr := m.applySubscriptionsInPlace(normalized, persist); hotErr == nil {
+			return result, nil
+		} else {
+			m.logger.Warn("subscription address could not be applied in place; rebuilding the runtime",
+				"component", "config", "event", "subscription_hot_apply_failed", "error", hotErr)
+		}
+	}
 	next, err := m.build(normalized)
 	if err != nil {
 		return ApplyResult{}, fmt.Errorf("initialize runtime: %w", err)
@@ -457,8 +534,17 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	}
 	m.rotation.Configure(normalized.Rotation)
 	next.gateway.syncRotation()
+	// Stop the old tunnel process before the replacement starts: both own the
+	// same controller port and data directory, so a swap must not let them race
+	// for the listeners. StopMihomoTunnels is idempotent and previous.cancel()
+	// repeats it safely.
+	if current != nil && (current.config.Mihomo.Enabled || normalized.Mihomo.Enabled) {
+		current.gateway.StopMihomoTunnels()
+	}
 	m.start(next)
 	previous := m.current.Swap(next)
+	m.hotFront.Store("")
+	m.hotChain.Store("")
 	m.warpPool, m.warpKey = next.warpPool, next.warpKey
 	if previous != nil {
 		previous.cancel()
@@ -476,6 +562,75 @@ func (m *RuntimeController) applyLocked(candidate config.Config, persist bool) (
 	}
 	m.logger.Info("configuration applied", "component", "config", "event", "config_applied", "restart_required", result.RestartRequired, "restart_fields", result.RestartFields)
 	return result, nil
+}
+
+// subscriptionOnlyChange reports whether candidate differs from the running
+// config in nothing but the subscription addresses, i.e. whether it can be
+// applied without rebuilding the runtime.
+func subscriptionOnlyChange(running, candidate config.Config) bool {
+	sameFront := strings.TrimSpace(running.Mihomo.SubscriptionURL) == strings.TrimSpace(candidate.Mihomo.SubscriptionURL)
+	sameChain := running.Mihomo.Chain.SubscriptionLink() == candidate.Mihomo.Chain.SubscriptionLink()
+	if sameFront && sameChain {
+		return false
+	}
+	// A cleared front pool leaves its group with no nodes, which only a render
+	// fixes; a first link is still a re-point of a download that exists.
+	if strings.TrimSpace(running.Mihomo.SubscriptionURL) != "" && strings.TrimSpace(candidate.Mihomo.SubscriptionURL) == "" {
+		return false
+	}
+	// The chain provider and its group only exist while the chain has a link, so
+	// gaining or losing that link is a render, not a re-point.
+	if (running.Mihomo.Chain.SubscriptionLink() == "") != (candidate.Mihomo.Chain.SubscriptionLink() == "") {
+		return false
+	}
+	// A chain section on one side only moves the first hop, which is structural.
+	if (running.Mihomo.Chain == nil) != (candidate.Mihomo.Chain == nil) {
+		return false
+	}
+	running.Mihomo.SubscriptionURL = candidate.Mihomo.SubscriptionURL
+	if running.Mihomo.Chain != nil {
+		// Copy instead of writing through the pointer: running shares it with the
+		// live runtime snapshot.
+		chain := *running.Mihomo.Chain
+		chain.SubscriptionURL = candidate.Mihomo.Chain.SubscriptionURL
+		running.Mihomo.Chain = &chain
+	}
+	// The legacy mirror repeats the same address. Publish it on a copy as well.
+	if running.Mihomo.Subscription != nil && running.Mihomo.Subscription.Link() != candidate.Mihomo.Subscription.Link() {
+		mirror := *running.Mihomo.Subscription
+		mirror.URL = candidate.Mihomo.Subscription.Link()
+		running.Mihomo.Subscription = &mirror
+	}
+	return reflect.DeepEqual(running, candidate)
+}
+
+// applySubscriptionsInPlace saves the new config and re-points the downloads of
+// the running runtime, so the tunnel stack keeps its process, its listeners and
+// every live connection.
+func (m *RuntimeController) applySubscriptionsInPlace(candidate config.Config, persist bool) (ApplyResult, error) {
+	current := m.current.Load()
+	if current == nil {
+		return ApplyResult{}, errors.New("gateway is not running")
+	}
+	if persist {
+		if err := config.SaveAtomic(m.configPath, candidate); err != nil {
+			return ApplyResult{}, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	changed, err := current.gateway.UpdateMihomoSubscriptions(ctx, candidate.Mihomo)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	if changed {
+		m.hotFront.Store(candidate.Mihomo.SubscriptionURL)
+		m.hotChain.Store(candidate.Mihomo.Chain.SubscriptionLink())
+	}
+	m.redactor.Replace(candidate)
+	m.logger.Info("subscription applied in place", "component", "config",
+		"event", "config_applied_in_place", "changed", changed)
+	return ApplyResult{Applied: true}, nil
 }
 
 // Reload re-reads the config file and applies it without rewriting it, unless
@@ -520,7 +675,44 @@ type ResourceSnapshot struct {
 	Proxies   []ProxyStatus                 `json:"proxies"`
 	Anonymous bool                          `json:"anonymous"`
 	Warp      *WarpStatus                   `json:"warp,omitempty"`
+	Mihomo    *MihomoStatus                 `json:"mihomo,omitempty"`
 	Metadata  modelcatalog.MetadataSnapshot `json:"metadata"`
+}
+
+// MihomoStatus reports the tunnel side: the subscription's last download and
+// health round, the request pool, each route's health and the front-node
+// regions. It is what the console needs to explain why traffic moved.
+type MihomoStatus struct {
+	Subscription *mihomo.SubscriptionStatus `json:"subscription,omitempty"`
+	Tunnels      []MihomoTunnelStatus       `json:"tunnels,omitempty"`
+	// Egress is each request tunnel's observed public address, the equivalent of
+	// the WARP exit list the built-in mode used to show.
+	Egress []mihomo.Egress `json:"egress,omitempty"`
+	// Pool is every tunnel with its role, request and standby alike: the overview
+	// needs the standby slots too, or a 3x pool looks like an idle one.
+	Pool []mihomo.Egress `json:"pool,omitempty"`
+	// RequestPool and PoolSize are the request pool as it stands and as it is
+	// configured. A shortfall means the standby pool had nothing ready.
+	RequestPool int `json:"request_pool,omitempty"`
+	RequestWant int `json:"request_want,omitempty"`
+	// Regions is the front-node pool by region: nodes, alive nodes and the
+	// tunnels each region holds.
+	Regions []mihomo.RegionStat `json:"regions,omitempty"`
+	// Runtime is the mihomo process itself: pid, recoveries, and whether it
+	// had to fall back to the DIRECT config. Nil when tunnels are off.
+	Runtime *mihomo.RuntimeState `json:"runtime,omitempty"`
+	// ExitPool is the 429 verdict table: which addresses and /64 blocks the
+	// upstream has already limited today.
+	ExitPool *mihomo.ExitPoolStats `json:"exit_pool,omitempty"`
+}
+
+// MihomoTunnelStatus is one route backed by a mihomo provider.
+type MihomoTunnelStatus struct {
+	Index         int        `json:"index"`
+	Route         string     `json:"route"`
+	Provider      string     `json:"provider"`
+	Healthy       bool       `json:"healthy"`
+	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 }
 
 // WarpStatus is the operator view of the WARP egress pool.
@@ -624,6 +816,57 @@ func (m *RuntimeController) Resources() ResourceSnapshot {
 			Enabled: true, Stack: snapshot.Stack, Size: snapshot.Size,
 			Active: snapshot.Active, Standby: snapshot.Standby, Cooling: snapshot.Cooling,
 			Egress: snapshot.Egress,
+		}
+	}
+	if gateway.cfg.Mihomo.Enabled || gateway.supervisor.Load() != nil {
+		status := func() *MihomoStatus {
+			if result.Mihomo == nil {
+				result.Mihomo = &MihomoStatus{}
+			}
+			return result.Mihomo
+		}
+		for _, proxy := range gateway.transports.items {
+			if proxy.provider == "" {
+				continue
+			}
+			tunnel := MihomoTunnelStatus{
+				Index: proxy.index, Route: config.RedactURL(proxy.name),
+				Provider: proxy.provider, Healthy: proxy.healthy.Load(),
+			}
+			if gateway.tunnels != nil {
+				if remaining := gateway.tunnels.CooldownRemaining(proxy.provider); remaining > 0 {
+					until := time.Now().Add(remaining)
+					tunnel.CooldownUntil = &until
+				}
+			}
+			current := status()
+			current.Tunnels = append(current.Tunnels, tunnel)
+		}
+		if snapshot, ok := gateway.MihomoSubscriptionStatus(); ok {
+			status().Subscription = &snapshot
+		}
+		if egress := gateway.MihomoEgress(); len(egress) > 0 {
+			status().Egress = egress
+		}
+		if request, _, want := gateway.MihomoPoolCounts(); want > 0 {
+			current := status()
+			current.RequestPool = request
+			current.RequestWant = want
+		}
+		if stats, ok := gateway.MihomoExitPool(); ok {
+			status().ExitPool = &stats
+		}
+		if pool := gateway.MihomoPool(); len(pool) > 0 {
+			status().Pool = pool
+		}
+		regionCtx, cancelRegions := context.WithTimeout(context.Background(), 3*time.Second)
+		regions := gateway.MihomoRegionStats(regionCtx)
+		cancelRegions()
+		if len(regions) > 0 {
+			status().Regions = regions
+		}
+		if runtime, ok := gateway.MihomoRuntime(); ok {
+			status().Runtime = &runtime
 		}
 	}
 	return result

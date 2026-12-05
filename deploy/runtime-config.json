@@ -76,7 +76,7 @@
     "listen": "0.0.0.0:8080",
     "password_hash": "$argon2id$v=19$m=65536,t=3,p=2$EgeEmx14dyYsG561/KoBXw$+SeOBqn9WQAJWWgb9guAR8KHNgFUlVrQkZCFVe6NnkI",
     "session_ttl_minutes": 720,
-    "username": "admin"
+    "username": "xinqiao"
   },
   "zen_keys": []
 }

@@ -21,6 +21,7 @@ type healthResponse struct {
 	Keys    healthKeys    `json:"keys"`
 	Proxies healthProxies `json:"proxies"`
 	Warp    *healthWarp   `json:"warp,omitempty"`
+	Mihomo  *healthMihomo `json:"mihomo,omitempty"`
 	Issues  []string      `json:"issues,omitempty"`
 }
 
@@ -61,12 +62,21 @@ type healthWarp struct {
 	Cooling int    `json:"cooling"`
 }
 
+// healthMihomo reports the supervised tunnel pool. It is omitted when mihomo
+// is off so consumers that do not use it see the same document as before.
+type healthMihomo struct {
+	Ready  bool   `json:"ready"`
+	Status string `json:"status"`
+	Total  int    `json:"total"`
+	Active int    `json:"active"`
+}
+
 // handleHealth reports readiness. It answers 503 while the model catalog is
-// pending or empty, while WARP is enabled but no exit is active, or while no
-// proxy is healthy when free traffic cannot leave through WARP (WARP off, or Go
-// keys configured). Any issue, including a stale catalog or no upstream
-// credentials, marks the status degraded, except that a pending catalog reports
-// starting.
+// pending or empty, while WARP is enabled but no exit is active, while mihomo
+// is enabled but its pool has not come up, or while no proxy is healthy when
+// free traffic cannot leave through a tunnel. Any issue, including a stale
+// catalog or no upstream credentials, marks the status degraded, except that a
+// pending catalog reports starting.
 func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	_, models := g.availableModels()
 	proxyTotal, proxyHealthy := g.transports.healthCounts()
@@ -133,10 +143,34 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if warpBlocking {
 		issues = append(issues, "warp_unavailable")
 	}
+	// The tunnel pool is a hard dependency for the free lane: its listeners are
+	// the only routes, so a pool that has not come up cannot serve a request.
+	var mihomoStatus *healthMihomo
+	mihomoBlocking := false
+	if g.cfg.Mihomo.Enabled {
+		ready := g.MihomoReady()
+		request, total, want := g.MihomoPoolCounts()
+		state := "unavailable"
+		switch {
+		case ready:
+			state = "ready"
+		case g.supervisor.Load() != nil:
+			state = "starting"
+		}
+		mihomoStatus = &healthMihomo{Ready: ready, Status: state, Total: total, Active: request}
+		if !ready {
+			mihomoBlocking = true
+			issues = append(issues, "mihomo_unavailable")
+		} else if want > 0 && request < want {
+			issues = append(issues, "mihomo_pool_short")
+		}
+	}
 	// Proxies carry Go-tier traffic whenever Go keys exist, and every lane
-	// while WARP is off; free-model traffic alone does not need them.
-	proxyBlocking := proxyHealthy == 0 && (g.warp == nil || goKeys > 0 || g.cfg.ZenOAuth != nil)
-	sharedRequired := g.cfg.GoOAuth != nil || g.cfg.ZenOAuth != nil || g.cfg.Anonymous && g.warp == nil
+	// while neither tunnel stack is up; free-model traffic alone does not need
+	// them when a tunnel provides the egress.
+	tunneled := g.warp != nil || g.cfg.Mihomo.Enabled
+	proxyBlocking := proxyHealthy == 0 && (!tunneled || goKeys > 0 || g.cfg.ZenOAuth != nil)
+	sharedRequired := g.cfg.GoOAuth != nil || g.cfg.ZenOAuth != nil || g.cfg.Anonymous && !tunneled
 	if sharedRequired && sharedHealthy == 0 {
 		proxyBlocking = true
 		issues = append(issues, "no_healthy_shared_proxies")
@@ -149,7 +183,7 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if len(issues) > 0 {
 		status = "degraded"
 	}
-	blocking := modelStatus == "pending" || modelStatus == "empty" || warpBlocking || proxyBlocking
+	blocking := modelStatus == "pending" || modelStatus == "empty" || warpBlocking || mihomoBlocking || proxyBlocking
 	httpStatus := http.StatusOK
 	ready := !blocking
 	if blocking {
@@ -180,6 +214,7 @@ func (g *Gateway) handleHealth(w http.ResponseWriter, _ *http.Request) {
 			Unhealthy: proxyTotal - proxyHealthy,
 		},
 		Warp:   warpStatus,
+		Mihomo: mihomoStatus,
 		Issues: issues,
 	})
 }

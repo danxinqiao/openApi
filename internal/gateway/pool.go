@@ -39,6 +39,26 @@ type proxyTransport struct {
 	healthy      atomic.Bool
 	checking     atomic.Bool
 	blockedUntil atomic.Int64
+	// provider is the mihomo provider whose listener this route dials, empty
+	// when the route is a plain proxy or direct.
+	provider string
+	// standby marks a route the tunnel supervisor keeps out of the request
+	// pool. The listener, device and port stay the same; only the service
+	// role changes, so the route table never has to be rebuilt.
+	standby atomic.Bool
+}
+
+// markStandby switches this route in or out of the request pool.
+func (t *proxyTransport) markStandby(standby bool) {
+	if t == nil {
+		return
+	}
+	t.standby.Store(standby)
+}
+
+// inService reports whether the route may carry a request right now.
+func (t *proxyTransport) inService() bool {
+	return t != nil && !t.standby.Load()
 }
 
 // proxyTransports holds every configured proxy route, indexed by
@@ -349,7 +369,7 @@ func (c *anonymousCursor) Next() *anonymousNode {
 			c.used[idx] = true
 			continue
 		}
-		if node.proxy.pool || (!c.used[idx] && node.proxy.healthy.Load() && node.cooldownUntil.Load() <= now) {
+		if node.proxy.pool || (!c.used[idx] && node.proxy.healthy.Load() && node.proxy.inService() && node.cooldownUntil.Load() <= now) {
 			c.used[idx] = true
 			return node
 		}
@@ -373,7 +393,7 @@ func (c *anonymousCursor) Next() *anonymousNode {
 			continue
 		}
 		node := c.pool.nodes[idx]
-		if isBlocked(node) {
+		if isBlocked(node) || !node.proxy.inService() {
 			continue
 		}
 		healthy := node.proxy.healthy.Load()
@@ -595,6 +615,29 @@ func (p *proxyTransports) CheckHealth(ctx context.Context, target string, timeou
 	return out
 }
 
+// ProbeAll checks every route, healthy or not, once. It is what the mihomo
+// preflight uses: a tunnel's loopback listener is bound only after the pool
+// comes up, so the first check has to run against routes that still claim to be
+// healthy. Proxies already being checked are skipped.
+func (p *proxyTransports) ProbeAll(ctx context.Context, target string, timeout time.Duration) []proxyHealthResult {
+	results := make(chan proxyHealthResult, len(p.items))
+	checks := 0
+	for _, proxy := range p.items {
+		if proxy.pool || !proxy.checking.CompareAndSwap(false, true) {
+			continue
+		}
+		checks++
+		go func(proxy *proxyTransport) {
+			results <- p.checkClaimedProxy(ctx, proxy, target, timeout)
+		}(proxy)
+	}
+	out := make([]proxyHealthResult, 0, checks)
+	for range checks {
+		out = append(out, <-results)
+	}
+	return out
+}
+
 // checkClaimedProxy sends one GET to target through proxy after the caller
 // has acquired checking, and releases that claim when done. Any HTTP response
 // marks the proxy healthy, a proxy-route failure marks it unhealthy, and any
@@ -789,6 +832,48 @@ func (p *upstreamNodes) RestoreProxy(recoveredProxy int) int {
 
 func (p *upstreamNodes) Len() int { return len(p.nodes) }
 
+// AvoidStandby moves keys pinned to a route that just left the request pool to
+// the next route that still serves, so a bound key never dials a standby
+// tunnel.
+func (p *upstreamNodes) AvoidStandby() {
+	if p == nil || p.transports == nil {
+		return
+	}
+	p.bindingsMu.Lock()
+	defer p.bindingsMu.Unlock()
+	for _, node := range p.nodes {
+		current := int(node.proxyIndex.Load())
+		if current < 0 || current >= len(p.transports.items) {
+			continue
+		}
+		if p.transports.items[current].inService() {
+			continue
+		}
+		next := p.nextInServiceLocked(current)
+		if next < 0 {
+			continue
+		}
+		if current < len(p.bindingCount) {
+			p.bindingCount[current]--
+		}
+		node.proxyIndex.Store(int64(next))
+		p.bindingCount[next]++
+	}
+}
+
+// nextInServiceLocked finds the next route that may serve, scanning forward
+// from from. Callers hold bindingsMu.
+func (p *upstreamNodes) nextInServiceLocked(from int) int {
+	n := len(p.transports.items)
+	for step := 1; step <= n; step++ {
+		idx := (from + step) % n
+		if p.transports.items[idx].inService() {
+			return idx
+		}
+	}
+	return -1
+}
+
 // NodeByID resolves a node by its stable fingerprint. Callers only ever hold
 // the fingerprint, never the key value, so the lookup cannot leak a secret.
 func (p *upstreamNodes) NodeByID(id string) *upstreamNode {
@@ -862,7 +947,7 @@ func (p *upstreamNodes) replacementLocked(failedProxy int, healthyOnly bool) int
 	minimum := int(^uint(0) >> 1)
 	candidates := make([]int, 0, len(p.transports.items)-1)
 	for i := range p.transports.items {
-		if i == failedProxy || healthyOnly && !p.transports.items[i].healthy.Load() {
+		if i == failedProxy || healthyOnly && (!p.transports.items[i].healthy.Load() || !p.transports.items[i].inService()) {
 			continue
 		}
 		count := p.bindingCount[i]
@@ -929,7 +1014,7 @@ func (c *nodeCursor) Next() *upstreamNode {
 		i := (c.next + offset) % len(c.pool.nodes)
 		node := c.pool.nodes[i]
 		proxy := c.pool.Proxy(node)
-		healthy := proxy != nil && proxy.healthy.Load()
+		healthy := proxy != nil && proxy.healthy.Load() && proxy.inService()
 		until := node.cooldownUntil.Load()
 		if until <= now {
 			if healthy {

@@ -1,0 +1,97 @@
+{
+  // NCODE deployment with a supervised mihomo tunnel pool.
+  // Requires 1 vCPU / 1 GiB: the gateway and mihomo share the machine.
+  "listen": "0.0.0.0:8080",
+  "server_keys": ["sk-o2a-PU1kN7vh2yZfZyEVR9N55stLu26vaSuhWcH1Mhrd"],
+  "zen_keys": [],
+  "go_keys": [],
+  "anonymous": true,
+  "keys_direct": false,
+  // WARP stays off: mihomo owns the egress, and two independent tunnel stacks
+  // on one CPU would fight for the same quota.
+  "warp": {
+    "enabled": false
+  },
+  // Free-lane egress comes from the mihomo listeners, so the plain proxy list
+  // is unused while mihomo.enabled is true.
+  "proxies": ["direct"],
+  "proxyfile": "",
+  "mihomo": {
+    "enabled": true,
+    // Request pool size. The supervisor runs three times this many tunnels
+    // (the rest are warm standbys), so 2 means six mihomo listeners.
+    "tunnels": 2,
+    "subscription_url": "",
+    "controller": "127.0.0.1:19100",
+    "data_dir": "/data/mihomo",
+    "binary": "/usr/local/bin/mihomo",
+    "listener_base_port": 18001,
+    "timeout_seconds": 10,
+    "min_interval_seconds": 60,
+    "max_rotations": 3,
+    "rotate_on_429": true,
+    "rotate_on_block": true,
+    "front_retry": 1,
+    "probe_timeout_seconds": 8,
+    "exit_rotate_seconds": 3600,
+    "chain": {
+      "enabled": false
+    }
+  },
+  "upstream": {
+    "zen": "https://opencode.ai/zen",
+    "go": "https://opencode.ai/zen/go",
+    "anonymous": "https://opencode.ai/inference"
+  },
+  "retry": {
+    "max_attempts": 3,
+    "timeout_seconds": 300,
+    "stream_resume_enabled": false,
+    "stream_resume_max_attempts": 1,
+    "stream_resume_timeout": 60
+  },
+  "models": {
+    "refresh_seconds": 600,
+    "protocols": {},
+    "aliases": {},
+    "strip_free_suffix": false,
+    "free_only": false,
+    "active_probes": false
+  },
+  "performance": {
+    "max_idle_conns": 64,
+    "max_idle_conns_per_host": 8,
+    "max_conns_per_host": 16,
+    "idle_conn_timeout_seconds": 60,
+    "connect_timeout_seconds": 5,
+    "failure_cooldown_seconds": 15,
+    "attempt_timeout_seconds": 0,
+    "first_event_timeout_seconds": 120,
+    "max_anonymous_exits": 6,
+    "free_tier_block_seconds": 900
+  },
+  "logging": {
+    "level": "info",
+    "ring_size": 200,
+    "dump_request_bodies": false
+  },
+  "webui": {
+    "enabled": true,
+    "listen": "0.0.0.0:8080",
+    "username": "xinqiao",
+    "password_hash": "$argon2id$v=19$m=65536,t=3,p=2$EgeEmx14dyYsG561/KoBXw$+SeOBqn9WQAJWWgb9guAR8KHNgFUlVrQkZCFVe6NnkI",
+    "session_ttl_minutes": 720
+  },
+  "prefer": "zen",
+  "rotation": {
+    "sota": {
+      "alias": "sota",
+      "order": ["deepseek-v4.1-flash", "glm-5.3", "grok-4.6", "kimi-k3", "qwen3.8-max"]
+    },
+    "sweet": {
+      "alias": "sweet",
+      "order": []
+    },
+    "first_output_seconds": 30
+  }
+}

@@ -2,6 +2,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,10 @@ func (a *Server) Handler() http.Handler {
 	mux.Handle("POST /api/config/reload", a.authenticate(a.csrf(http.HandlerFunc(a.handleReload))))
 	mux.Handle("POST /api/config/reveal", a.authenticate(a.csrf(http.HandlerFunc(a.handleReveal))))
 	mux.Handle("POST /api/proxies/check", a.authenticate(a.csrf(http.HandlerFunc(a.handleCheckProxy))))
+	mux.Handle("POST /api/mihomo/subscription/refresh", a.authenticate(a.csrf(http.HandlerFunc(a.handleMihomoRefresh))))
+	mux.Handle("POST /api/mihomo/restart", a.authenticate(a.csrf(http.HandlerFunc(a.handleMihomoRestart))))
+	mux.Handle("POST /api/mihomo/stop", a.authenticate(a.csrf(http.HandlerFunc(a.handleMihomoStop))))
+	mux.Handle("POST /api/mihomo/start", a.authenticate(a.csrf(http.HandlerFunc(a.handleMihomoStart))))
 	mux.Handle("PUT /api/account", a.authenticate(a.csrf(http.HandlerFunc(a.handleAccount))))
 	mux.Handle("GET /api/monitor", a.authenticate(http.HandlerFunc(a.handleMonitor)))
 	mux.Handle("GET /api/debug/models", a.authenticate(http.HandlerFunc(a.handleDebugModels)))
@@ -162,6 +167,7 @@ type ConfigView struct {
 	Anonymous     bool                     `json:"anonymous"`
 	KeysDirect    bool                     `json:"keys_direct"`
 	Warp          config.WarpConfig        `json:"warp"`
+	Mihomo        MihomoView               `json:"mihomo"`
 	Proxies       []SecretView             `json:"proxies"`
 	ProxyFile     string                   `json:"proxyfile"`
 	ProxyBindings map[string]string        `json:"proxy_bindings,omitempty"`
@@ -235,6 +241,7 @@ type ConfigUpdate struct {
 	Anonymous     bool                     `json:"anonymous"`
 	KeysDirect    *bool                    `json:"keys_direct,omitempty"`
 	Warp          WarpUpdate               `json:"warp"`
+	Mihomo        *config.MihomoConfig     `json:"mihomo,omitempty"`
 	Proxies       []SecretInput            `json:"proxies"`
 	ProxyFile     string                   `json:"proxyfile"`
 	ProxyBindings map[string]string        `json:"proxy_bindings,omitempty"`
@@ -295,12 +302,19 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	if update.ProxyBindings != nil {
 		proxyBindings = update.ProxyBindings
 	}
+	mihomo := current.Mihomo
+	if update.Mihomo != nil {
+		mihomo = mihomoFrom(current.Mihomo, *update.Mihomo)
+	}
 	candidate := config.Config{
 		ServerKeyMetadata: current.ServerKeyMetadata,
 		Rotation:          current.Rotation,
 		GoOAuth:           current.GoOAuth,
 		ZenOAuth:          current.ZenOAuth,
-		Listen:            update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp.WarpConfig, Proxies: proxies, ProxyFile: update.ProxyFile,
+		// The form carries only the visible tunnel controls; mihomoFrom keeps the
+		// installed and derived fields that the save must not drop.
+		Mihomo: mihomo,
+		Listen: update.Listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp.WarpConfig, Proxies: proxies, ProxyFile: update.ProxyFile,
 		ProxyBindings: proxyBindings,
 		KeysDirect:    current.KeysDirect,
 		Upstream:      update.Upstream, Retry: update.Retry.RetryConfig, Models: update.Models.ModelsConfig, Performance: update.Performance, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
@@ -414,6 +428,50 @@ func (a *Server) handleReveal(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"server_keys": cfg.ServerKeys, "zen_keys": cfg.ZenKeys, "go_keys": cfg.GoKeys, "proxies": cfg.Proxies})
 }
 
+// handleMihomoRestart restarts the tunnel process in place. Accounts, providers
+// and the rendered config are reused; only the process is replaced, which is
+// what an operator needs after changing something mihomo reads at startup.
+func (a *Server) handleMihomoRestart(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := a.manager.RestartMihomoTunnels(ctx); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "mihomo_restart_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleMihomoStop stops the tunnel process until it is started again. The
+// watchdog respects this, so it will not be resurrected.
+func (a *Server) handleMihomoStop(w http.ResponseWriter, _ *http.Request) {
+	if err := a.manager.StopMihomoTunnels(); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "mihomo_stop_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleMihomoStart starts a stopped tunnel process.
+func (a *Server) handleMihomoStart(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := a.manager.StartMihomoRuntime(ctx); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "mihomo_start_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// handleMihomoRefresh downloads the front-node subscription again on demand,
+// which is what the "update subscription" button calls.
+func (a *Server) handleMihomoRefresh(w http.ResponseWriter, r *http.Request) {
+	if err := a.manager.RefreshMihomoSubscription(r.Context()); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "subscription_refresh_failed", err.Error())
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
 // handleMonitor answers with the build version, the metrics snapshot and the
 // current resource counts.
 func (a *Server) handleMonitor(w http.ResponseWriter, _ *http.Request) {
@@ -517,6 +575,7 @@ func (a *Server) configView() ConfigView {
 	upstream.Anonymous = config.RedactURL(upstream.Anonymous)
 	return ConfigView{
 		Listen: cfg.Listen, ServerKeys: maskSecrets(cfg.ServerKeys, false), ZenKeys: maskSecrets(cfg.ZenKeys, false), GoKeys: maskSecrets(cfg.GoKeys, false), Anonymous: cfg.Anonymous, Warp: cfg.Warp,
+		Mihomo:  mihomoView(cfg.Mihomo),
 		Proxies: maskSecrets(cfg.Proxies, true), ProxyFile: cfg.ProxyFile, ProxyBindings: proxyBindings, KeysDirect: cfg.KeysDirect, Upstream: upstream, Retry: cfg.Retry, Models: cfg.Models,
 		Performance: cfg.Performance, Logging: cfg.Logging, Prefer: cfg.Prefer, Reasoning: cfg.Reasoning,
 		WebUI:     WebUIView{Enabled: cfg.WebUI.Enabled, Listen: cfg.WebUI.Listen, Username: cfg.WebUI.Username, SessionTTLMinutes: cfg.WebUI.SessionTTLMinutes},

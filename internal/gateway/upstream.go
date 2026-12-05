@@ -614,11 +614,18 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 					break
 				}
 			} else if peekNetworkAbuseBlock(resp) {
-				// The free tier flagged this egress IP. The other lane leaves
-				// from the same IP and would answer the same way, so cool the
-				// exit and move on to another one instead of adding attempts
-				// that only lengthen the penalty. The body is restored, so the
-				// caller still forwards the upstream error.
+				// The free tier flagged this egress IP. With mihomo in front,
+				// the remedy is to rebuild the tunnel behind this route: the
+				// listener keeps its address while its egress becomes a fresh
+				// WARP IP, so the attempt is retried instead of cooling the
+				// exit. The body is restored, so a reprompt that ends up here
+				// again still forwards the upstream error.
+				if g.rotateTunnelForStatus(ctx, node.proxy, resp, resp.StatusCode) {
+					continue
+				}
+				// Without a mihomo provider, cool the exit and move on: the
+				// other lane leaves from the same IP and would answer the same
+				// way, so extra attempts only lengthen the penalty.
 				node.proxy.markBlocked(time.Now().Add(g.freeTierBlockTTL()))
 				lastErr = errFreeTierIPBlocked
 				blocked = true
@@ -632,6 +639,11 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 				g.logger.Warn("upstream rejected the request; not trying other upstreams", "component", "upstream", "event", "deterministic_rejection", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
 				break
 			} else {
+				// A rate-limited exit is rebuilt rather than cooled: the retry
+				// on the next upstream, and every request after it, leaves from
+				// a new WARP IP behind the same listener. Honoring Retry-After
+				// keeps a hard limit from being churned through.
+				g.rotateTunnelForStatus(ctx, node.proxy, resp, resp.StatusCode)
 				g.logger.Debug("anonymous upstream returned an error response; trying the next upstream or proxy", "component", "upstream", "event", "anonymous_attempt_response_failed", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", config.RedactURL(node.proxy.name), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
 			}
 			if index+1 < len(upstreams) && !node.proxy.healthy.Load() {

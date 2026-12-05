@@ -137,6 +137,80 @@ func (g *Gateway) StartProxyHealthChecks(ctx context.Context) {
 	}()
 }
 
+// preflightTunnelExits verifies every tunnel against the origin before traffic
+// is routed through it, so the first request uses an exit that already answered
+// instead of discovering a dead one per request. Two passes are made because a
+// fresh MASQUE session can lose its first handshake; a tunnel that fails both
+// stays marked unhealthy until the scheduled recheck or a real request restores
+// it.
+func (g *Gateway) preflightTunnelExits(ctx context.Context) {
+	if g == nil || g.transports == nil {
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	defer cancel()
+	// The egress probe runs on its own already and tells a broken WARP exit
+	// apart from a broken front node. Waiting for its first round costs no extra
+	// probe and keeps the origin check from retiring nodes for a dead exit.
+	g.awaitFirstEgress(ctx, 30*time.Second)
+	for pass := 1; pass <= 2; pass++ {
+		results := g.transports.ProbeAll(checkCtx, proxyHealthCheckURL, proxyHealthCheckTimeout)
+		if len(results) == 0 {
+			return
+		}
+		failed := 0
+		for _, result := range results {
+			g.applyProxyHealthResult(result, "tunnel preflight", 0)
+			if result.err != nil {
+				failed++
+			}
+		}
+		g.logger.Info("tunnel preflight finished", "component", "proxy", "event", "tunnel_preflight",
+			"pass", pass, "checked", len(results), "failed", failed)
+		if failed == 0 {
+			return
+		}
+		select {
+		case <-checkCtx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+// awaitFirstEgress waits until every tunnel has reported one egress probe, so
+// failures are attributed correctly. It gives up quietly: the preflight must
+// still run when mihomo never reports, and the tunnel is then blamed as before.
+func (g *Gateway) awaitFirstEgress(ctx context.Context, limit time.Duration) {
+	supervisor := g.supervisor.Load()
+	if supervisor == nil {
+		return
+	}
+	deadline := time.Now().Add(limit)
+	for {
+		known := 0
+		snapshot := supervisor.EgressSnapshot()
+		for _, egress := range snapshot {
+			if fresh, _ := supervisor.TunnelExitStatus(egress.Provider); fresh {
+				known++
+			}
+		}
+		if len(snapshot) == 0 || known == len(snapshot) {
+			return
+		}
+		if time.Now().After(deadline) {
+			g.logger.Warn("egress probe did not report before preflight", "component", "proxy",
+				"event", "tunnel_preflight_no_egress", "tunnels", len(snapshot), "reported", known)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 // applyProxyHealthResult acts on one health check: a pass restores a proxy
 // that was unhealthy, a proxy-route failure rebinds its keys only while some
 // proxy is still healthy, and an inconclusive error changes nothing. source

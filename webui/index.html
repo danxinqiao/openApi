@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title data-i18n="doc.title">opencode2api 控制台</title>
+    <title>NCODE</title>
     <link
       rel="icon"
       href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230a0a0a'/><circle cx='16' cy='16' r='8' fill='none' stroke='white' stroke-width='3'/><circle cx='16' cy='16' r='2.6' fill='white'/></svg>"
@@ -21,7 +21,7 @@
     <section id="login" class="login-view">
       <form id="login-form" class="login-card">
         <div class="login-lang"><select class="lang-switch" data-lang-switch aria-label="语言"></select></div>
-        <h1 class="login-name" data-i18n="login.title">opencode2api 控制台</h1>
+        <h1 class="login-name">NCODE</h1>
         <div class="field">
           <label for="login-user" data-i18n="login.username">账号</label>
           <input id="login-user" autocomplete="username" required />
@@ -38,7 +38,7 @@
     <div id="app" class="app hidden">
       <aside class="sidebar">
         <div class="brand">
-          <span class="brand-name">opencode2api</span>
+          <span class="brand-name">NCODE</span>
         </div>
         <nav class="nav" aria-label="页面导航">
           <div class="nav-group">
@@ -830,6 +830,7 @@
                 <button class="tab active" data-tab="service" role="tab" aria-selected="true" data-i18n="config.tab.service">服务</button>
                 <button class="tab" data-tab="keys" role="tab" aria-selected="false" data-i18n="config.tab.keys">密钥与匿名</button>
                 <button class="tab" data-tab="proxies" role="tab" aria-selected="false" data-i18n="config.tab.proxies">代理</button>
+                <button class="tab" data-tab="mihomo" role="tab" aria-selected="false" data-i18n="config.tab.mihomo">隧道</button>
                 <button class="tab" data-tab="upstream" role="tab" aria-selected="false" data-i18n="config.tab.upstream">上游与模型</button>
                 <button class="tab" data-tab="reasoning" role="tab" aria-selected="false" data-i18n="config.tab.reasoning">推理与性能</button>
                 <button class="tab" data-tab="logging" role="tab" aria-selected="false" data-i18n="config.tab.logging">日志</button>
@@ -1026,6 +1027,77 @@
                         <input id="c-warp-fallback" type="checkbox" />
                         <span data-i18n="config.warp.fallback">匿名 WARP 限流、IP 封锁或明确不可用时，允许回退至已配置代理／直连</span>
                       </label>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div data-panel="mihomo" class="stack hidden" role="tabpanel">
+                <section class="section">
+                  <div class="section-head">
+                    <div>
+                      <h2 class="section-title" data-i18n="config.mihomo.title">mihomo 隧道</h2>
+                      <p class="section-caption" data-i18n="config.mihomo.caption">
+                        打开开关即可：自动注册 WARP、生成配置并拉起 mihomo。启用后上方代理列表失效，请求全部走隧道，每条隧道一个独立 IPv6 出口。
+                      </p>
+                    </div>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-mihomo-enabled" type="checkbox" />
+                        <span data-i18n="config.mihomo.enabled">启用 mihomo 隧道</span>
+                      </label>
+                      <p class="config-warning" data-i18n="config.mihomo.enabled.hint">
+                        mihomo 与 WARP 互斥，开启前请先关闭 WARP。隧道进程由网关看护，异常退出会自动重启。
+                      </p>
+                    </div>
+                    <div class="field">
+                      <label for="c-mihomo-tunnels" data-i18n="config.mihomo.tunnels">隧道数量</label>
+                      <input id="c-mihomo-tunnels" type="number" min="1" max="32" step="1" />
+                      <p class="section-caption" data-i18n="config.mihomo.tunnels.hint">
+                        每条隧道一个 WARP 账户和一个 IPv6 出口；实际运行数量为配置值的三倍（请求池 + 两倍热备）。
+                      </p>
+                    </div>
+                    <div class="field full">
+                      <label for="c-mihomo-front-links" data-i18n="config.mihomo.sub.url">前置节点（订阅链接或 socks5/http 代理，每行一个）</label>
+                      <textarea id="c-mihomo-front-links" rows="4" spellcheck="false"
+                        placeholder="https://example.com/subscribe?token=...&#10;socks5://user:pass@1.2.3.4:1080&#10;http://user:pass@relay.example.com:3128"></textarea>
+                      <p class="section-caption" data-i18n="config.mihomo.sub.links.hint">
+                        支持一个订阅链接与若干手写代理混填：socks5:// 一律视为代理，带路径或查询的 http(s):// 视为订阅，带凭据或显式端口的视为 http 代理。行首 # 或 // 可整行注释停用。
+                      </p>
+                      <div class="actions">
+                        <button id="c-mihomo-sub-refresh" type="button" class="btn btn-sm" data-i18n="config.mihomo.sub.refresh">更新订阅</button>
+                      </div>
+                    </div>
+                    <div class="field full">
+                      <label class="check">
+                        <input id="c-mihomo-chain-enabled" type="checkbox" />
+                        <span data-i18n="config.mihomo.chain.enabled">启用链式代理（先走链式订阅，再用前置节点）</span>
+                      </label>
+                    </div>
+                    <div class="field full">
+                      <label for="c-mihomo-chain-links" data-i18n="config.mihomo.chain.links">链式第一跳（订阅链接或 socks5/http 代理，每行一个）</label>
+                      <textarea id="c-mihomo-chain-links" rows="4" spellcheck="false"
+                        placeholder="https://example.com/sub?uuid=...&#10;socks5://user:pass@1.2.3.4:1080"></textarea>
+                      <p class="section-caption" data-i18n="config.mihomo.chain.links.hint">
+                        仅链式代理开启时使用；留空即关闭第一跳。国内线路通常需先经第一跳才能连上前置节点。
+                      </p>
+                    </div>
+                    <div class="field full">
+                      <label data-i18n="config.mihomo.runtime.title">mihomo 进程</label>
+                      <p id="c-mihomo-runtime-status" class="section-caption" data-i18n="config.mihomo.runtime.none">未配置 mihomo 隧道。</p>
+                      <div class="actions">
+                        <button id="c-mihomo-start" type="button" class="btn btn-sm">启动</button>
+                        <button id="c-mihomo-restart" type="button" class="btn btn-sm">重启</button>
+                        <button id="c-mihomo-stop" type="button" class="btn btn-sm">停止</button>
+                      </div>
+                    </div>
+                    <div class="field full">
+                      <label data-i18n="config.mihomo.regions.title">节点地区统计</label>
+                      <div id="c-mihomo-regions" class="stack">
+                        <p class="section-caption" data-i18n="config.mihomo.regions.empty">暂无统计，保存并等隧道启动后显示。</p>
+                      </div>
                     </div>
                   </div>
                 </section>

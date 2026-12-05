@@ -41,6 +41,7 @@ type Config struct {
 	Anonymous         bool                         `json:"anonymous"`
 	KeysDirect        bool                         `json:"keys_direct"`
 	Warp              WarpConfig                   `json:"warp"`
+	Mihomo            MihomoConfig                 `json:"mihomo"`
 	Proxies           []string                     `json:"proxies"`
 	ProxyFile         string                       `json:"proxyfile"`
 	ProxyBindings     map[string]string            `json:"proxy_bindings,omitempty"`
@@ -383,6 +384,16 @@ func Normalize(path string, cfg Config) (Config, error) {
 	if err := cfg.Warp.Normalize(); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.Mihomo.Normalize(path); err != nil {
+		return Config{}, err
+	}
+	// The two egress stacks are alternatives, not layers: mihomo replaces the
+	// configured proxies with its own listeners, while WARP sends free traffic
+	// through an in-process tunnel. Enabling both would route the same requests
+	// through two tunnel stacks and split one CPU between them.
+	if cfg.Warp.Enabled && cfg.Mihomo.Enabled {
+		return Config{}, errors.New("warp.enabled and mihomo.enabled are mutually exclusive; disable one")
+	}
 	trimList(&cfg.ServerKeys)
 	remapServerKeyMetadata(&cfg)
 
@@ -704,6 +715,28 @@ func Clone(cfg Config) Config {
 	cfg.ZenOAuth = cloneOAuth(cfg.ZenOAuth)
 	cfg.Proxies = append([]string(nil), cfg.Proxies...)
 	cfg.effectiveProxies = append([]string(nil), cfg.effectiveProxies...)
+	if cfg.Mihomo.Bindings != nil {
+		bindings := make(map[string]string, len(cfg.Mihomo.Bindings))
+		for k, v := range cfg.Mihomo.Bindings {
+			bindings[k] = v
+		}
+		cfg.Mihomo.Bindings = bindings
+	}
+	cfg.Mihomo.RotateCommand = append([]string(nil), cfg.Mihomo.RotateCommand...)
+	cfg.Mihomo.Proxies = append([]string(nil), cfg.Mihomo.Proxies...)
+	if cfg.Mihomo.Subscription != nil {
+		subscription := *cfg.Mihomo.Subscription
+		cfg.Mihomo.Subscription = &subscription
+	}
+	if cfg.Mihomo.Chain != nil {
+		chain := *cfg.Mihomo.Chain
+		chain.Proxies = append([]string(nil), chain.Proxies...)
+		cfg.Mihomo.Chain = &chain
+	}
+	if cfg.Mihomo.DNSFallback != nil {
+		dns := *cfg.Mihomo.DNSFallback
+		cfg.Mihomo.DNSFallback = &dns
+	}
 	if cfg.Upstream.PromptEnvironment != nil {
 		environment := *cfg.Upstream.PromptEnvironment
 		if environment.IsGitRepo != nil {

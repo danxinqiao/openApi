@@ -29,8 +29,9 @@ function renderChecklist() {
     ],
     [
       t("检查 Proxy", "guide.step.proxy"),
-      t("至少一个代理节点健康，或 WARP 正在承载免费流量。", "guide.step.proxy.desc"),
+      t("至少一个代理节点健康，或 WARP / mihomo 隧道正在承载免费流量。", "guide.step.proxy.desc"),
       (resources.warp?.active || 0) > 0 ||
+        (resources.mihomo?.request_pool || 0) > 0 ||
         (resources.proxies || []).some((proxy) => proxy.healthy),
     ],
     [
@@ -92,6 +93,26 @@ function renderResources(resources) {
         el("td", {
           text: `${warp.active}/${warp.size} · ${(warp.egress || []).join(", ") || "-"}`,
         }),
+      ]),
+    );
+  }
+  const mihomo = resources.mihomo;
+  if (mihomo?.request_want || (mihomo?.egress || []).length) {
+    // mihomo is an egress stack, not a bound node: show it beside the proxies
+    // so the exits that carry traffic are visible without pretending it is one.
+    const request = mihomo.request_pool || 0;
+    const want = mihomo.request_want || 0;
+    const exits = (mihomo.egress || [])
+      .map((tunnel) => tunnel.ip || tunnel.ipv6)
+      .filter(Boolean);
+    proxies.append(
+      el("tr", {}, [
+        el("td", { text: `mihomo · ${request}/${want}` }),
+        el("td", {
+          class: `status ${request > 0 ? "ok" : "bad"}`,
+          text: request > 0 ? t("正常", "state.healthy") : t("不可用", "state.unavailable"),
+        }),
+        el("td", { text: exits.join(", ") || "-" }),
       ]),
     );
   }

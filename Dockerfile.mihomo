@@ -1,0 +1,76 @@
+# syntax=docker/dockerfile:1
+
+# Single-container image with the gateway and the mihomo tunnel process it
+# supervises. Use Dockerfile.scratch for the minimal single-process deployment;
+# this image exists for hosts that need a rotating WARP egress.
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
+
+RUN apk add --no-cache ca-certificates
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+RUN CGO_ENABLED=0 \
+    GOOS="${TARGETOS:-linux}" \
+    GOARCH="${TARGETARCH:-amd64}" \
+    go build \
+      -trimpath \
+      -tags netgo,osusergo \
+      -ldflags="-s -w -buildid= -X main.version=${VERSION}" \
+      -o /out/opencode2api ./cmd/opencode2api
+
+# Alpine, not scratch: the gateway has to start mihomo as a child process, which
+# needs a shell-free but complete userland for process reaping and pgid setup.
+FROM alpine:3.22
+
+ARG TARGETARCH
+ARG MIHOMO_VERSION=1.19.33
+
+# mihomo is fetched at build time from the release, with two mirrors ahead of
+# GitHub: a host that can reach GitHub today may not tomorrow, and a failed
+# download must not silently produce an image without a tunnel binary.
+RUN apk add --no-cache ca-certificates tzdata wget \
+    && case "${TARGETARCH:-amd64}" in \
+         amd64) mihomo_arch=amd64 ;; \
+         arm64) mihomo_arch=arm64 ;; \
+         *) echo "unsupported TARGETARCH ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && asset="mihomo-linux-${mihomo_arch}-v${MIHOMO_VERSION}.gz" \
+    && for base in \
+         "https://ghfast.top/https://github.com/MetaCubeX/mihomo/releases/download/v${MIHOMO_VERSION}" \
+         "https://gh-proxy.com/https://github.com/MetaCubeX/mihomo/releases/download/v${MIHOMO_VERSION}" \
+         "https://github.com/MetaCubeX/mihomo/releases/download/v${MIHOMO_VERSION}"; do \
+         if wget -q -O /tmp/mihomo.gz "$base/$asset"; then break; fi; \
+       done \
+    && test -s /tmp/mihomo.gz \
+    && gunzip -c /tmp/mihomo.gz > /usr/local/bin/mihomo \
+    && chmod 0755 /usr/local/bin/mihomo \
+    && rm -f /tmp/mihomo.gz \
+    && apk del wget \
+    && addgroup -S -g 65532 ncode \
+    && adduser -S -D -H -u 65532 -G ncode ncode \
+    && mkdir -p /data/mihomo \
+    && chown -R 65532:65532 /data
+
+COPY --from=builder /out/opencode2api /usr/local/bin/opencode2api
+COPY --chown=65532:65532 deploy/runtime-config-mihomo.json /data/config.json
+
+# One vCPU is the target: the Go runtime and mihomo share it, so the gateway
+# must not spawn a scheduler thread per core. Raise GOMEMLIMIT with the plan.
+ENV GOMAXPROCS=1 \
+    GOMEMLIMIT=700MiB \
+    MIHOMO_BIN=/usr/local/bin/mihomo
+
+WORKDIR /data
+EXPOSE 8080
+LABEL org.opencontainers.image.title="NCODE with mihomo tunnels" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
+
+USER 65532:65532
+CMD ["/usr/local/bin/opencode2api", "-config", "/data/config.json"]

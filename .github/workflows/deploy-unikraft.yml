@@ -16,7 +16,7 @@ jobs:
   image:
     name: Build rootfs and push
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     env:
       UKC_TOKEN: ${{ secrets.UKC_TOKEN }}
       UKC_ORG: ${{ vars.UKC_ORG }}
@@ -42,8 +42,19 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL https://unikraft.com/cli/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Build and push image
+      - name: Build and push minimal image
         if: steps.config.outputs.configured == 'true'
         run: |
-          unikraft build . --arch x86_64 \
+          unikraft build . --arch x86_64 --metro "$UKC_METRO" \
+            --build-arg "VERSION=${GITHUB_SHA}" \
             --output "${UKC_ORG}/opencode2api:${GITHUB_SHA::7}"
+
+      # Built straight from the Dockerfile so the image carries the mihomo
+      # binary and the gateway that supervises it; the Kraftfile above stays on
+      # the minimal scratch image. Tagged separately so a deploy can pin either.
+      - name: Build and push mihomo image
+        if: steps.config.outputs.configured == 'true'
+        run: |
+          unikraft build ./Dockerfile.mihomo --arch x86_64 --metro "$UKC_METRO" \
+            --build-arg "VERSION=${GITHUB_SHA}" \
+            --output "${UKC_ORG}/opencode2api:mihomo-${GITHUB_SHA::7}"

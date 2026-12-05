@@ -14,6 +14,23 @@
     "stack": "ipv6",
     "source_ipv6": ""
   },
+  // Optional supervised mihomo tunnel pool. Mutually exclusive with warp: both
+  // are egress stacks, and turning on mihomo ignores "proxies" entirely.
+  "mihomo": {
+    "enabled": false,
+    "tunnels": 2,
+    "subscription_url": "",
+    "controller": "127.0.0.1:19100",
+    "data_dir": "",
+    "binary": "",
+    "listener_base_port": 18001,
+    "timeout_seconds": 5,
+    "min_interval_seconds": 20,
+    "max_rotations": 3,
+    "rotate_on_429": true,
+    "rotate_on_block": true,
+    "chain": { "enabled": false }
+  },
   "proxies": ["direct"],
   "proxyfile": "",
   "upstream": {

@@ -24,12 +24,14 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"opencode2api/internal/config"
 	"opencode2api/internal/httpx"
 	"opencode2api/internal/identity"
 	"opencode2api/internal/jsonutil"
+	"opencode2api/internal/mihomo"
 	"opencode2api/internal/models"
 	"opencode2api/internal/oauth"
 	wire "opencode2api/internal/protocol"
@@ -77,6 +79,15 @@ type Gateway struct {
 	logger     *slog.Logger
 	redactor   *config.Redactor
 	transports *proxyTransports
+	// routeByProvider maps a mihomo provider to its route, so a pool change can
+	// switch that route out of service without rebuilding the whole table.
+	routeByProvider map[string]*proxyTransport
+	// tunnels rotates the mihomo provider behind a proxy route when its exit is
+	// rate limited. Nil when mihomo is not configured.
+	tunnels *tunnelRotator
+	// supervisor registers the WARP devices, renders the mihomo config and runs
+	// the process. Set after construction by StartMihomoTunnels.
+	supervisor atomic.Pointer[mihomo.Supervisor]
 	zenNodes   *upstreamNodes
 	goNodes    *upstreamNodes
 	anonymous  *anonymousNodes
@@ -133,12 +144,39 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 			injectedDirect = true
 		}
 	}
+	// With mihomo tunnels enabled the configured proxy list is ignored: every
+	// tunnel publishes its own loopback SOCKS listener, and those become the
+	// only routes. That mirrors the built-in WARP mode this replaces, and it is
+	// why enabling mihomo is exclusive with warp.enabled.
+	mihomoRoutes := false
+	if cfg.Mihomo.Enabled {
+		cfg.Mihomo.ListenerBasePort = mihomoBasePort(cfg.Mihomo)
+		proxyNames = mihomoTunnelProxies(cfg.Mihomo)
+		injectedDirect = false
+		mihomoRoutes = true
+	}
 	transports, err := transportPool(proxyNames, cfg.Performance, cfg.Performance.AttemptTimeout(time.Duration(cfg.Retry.TimeoutSeconds)*time.Second))
 	if err != nil {
 		return nil, err
 	}
 	if injectedDirect {
 		transports.items[len(transports.items)-1].keysOnly = true
+	}
+	routeByProvider := make(map[string]*proxyTransport, len(transports.items))
+	for index, item := range transports.items {
+		if mihomoRoutes {
+			// Tunnel routes are named by position: listener i is provider i.
+			item.provider = mihomo.ProviderFor(index + 1)
+		} else {
+			item.provider = cfg.Mihomo.ProviderFor(item.name)
+		}
+		if item.provider != "" {
+			routeByProvider[item.provider] = item
+		}
+	}
+	tunnels, err := newTunnelRotator(cfg.Mihomo, logger)
+	if err != nil {
+		return nil, fmt.Errorf("mihomo: %w", err)
 	}
 	cooldown := time.Duration(cfg.Performance.FailureCooldownSeconds) * time.Second
 	zenKeys := cfg.ZenKeys
@@ -163,22 +201,88 @@ func New(cfg config.Config, logger *slog.Logger, monitor *telemetry.Metrics, war
 	redactor := config.SecretRedactor()
 	redactor.Replace(cfg)
 	gateway := &Gateway{
-		cfg:            cfg,
-		rotation:       rotationManager,
-		logger:         logger,
-		redactor:       redactor,
-		transports:     transports,
-		zenNodes:       zenNodes,
-		goNodes:        goNodes,
-		anonymous:      anonymousPool(cfg.Anonymous, transports, cooldown, anonymousBackoffFromConfig(cfg.Models.AnonymousBackoff)),
-		warp:           warpPool,
-		catalog:        catalog,
-		monitor:        monitor,
-		attemptTimeout: attemptDeadline(cfg),
-		freeTierBlock:  time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second,
+		cfg:             cfg,
+		rotation:        rotationManager,
+		logger:          logger,
+		redactor:        redactor,
+		transports:      transports,
+		routeByProvider: routeByProvider,
+		tunnels:         tunnels,
+		zenNodes:        zenNodes,
+		goNodes:         goNodes,
+		anonymous:       anonymousPool(cfg.Anonymous, transports, cooldown, anonymousBackoffFromConfig(cfg.Models.AnonymousBackoff)),
+		warp:            warpPool,
+		catalog:         catalog,
+		monitor:         monitor,
+		attemptTimeout:  attemptDeadline(cfg),
+		freeTierBlock:   time.Duration(cfg.Performance.FreeTierBlockSeconds) * time.Second,
 	}
 	gateway.restoreOAuthCatalog()
 	return gateway, nil
+}
+
+// mihomoBase is the port base this process resolved, kept across config
+// reloads: the pool's own listeners occupy the block once it runs, so probing
+// again on a reload would move the base simply because we are the ones binding
+// it. A restart is what re-probes, which is when a foreign process can be
+// noticed.
+var mihomoBase atomic.Int64
+
+// mihomoBasePort resolves the data-port base once, shifting it when a foreign
+// process already binds part of the block.
+func mihomoBasePort(cfg config.MihomoConfig) int {
+	if base := mihomoBase.Load(); base > 0 {
+		return int(base)
+	}
+	base := cfg.ListenerBasePort
+	// A controller that answers belongs to the runtime being replaced: the busy
+	// ports are our own listeners, not a foreign process, so the base stays.
+	if !mihomo.ControllerAnswers(cfg.Controller, cfg.Secret) {
+		base = mihomo.ResolveBasePort(base, cfg.PoolCount())
+	}
+	mihomoBase.Store(int64(base))
+	return base
+}
+
+// applyRouteRole switches one tunnel in or out of the request pool. The route
+// keeps its listener, device and port; only the service role changes, so a pool
+// transition never rebuilds the route table.
+func (g *Gateway) applyRouteRole(provider string, request bool) {
+	if g == nil {
+		return
+	}
+	route, ok := g.routeByProvider[provider]
+	if !ok {
+		route = g.routeByName(provider)
+	}
+	if route != nil {
+		route.markStandby(!request)
+	}
+	if request {
+		return
+	}
+	// Keys pinned to the route that just left service move to a route that
+	// still serves, otherwise a bound key would dial a standby tunnel.
+	if g.zenNodes != nil {
+		g.zenNodes.AvoidStandby()
+	}
+	if g.goNodes != nil {
+		g.goNodes.AvoidStandby()
+	}
+}
+
+// routeByName resolves a provider to its route by position, which covers a boot
+// where the map has not been filled yet.
+func (g *Gateway) routeByName(provider string) *proxyTransport {
+	if g == nil || g.transports == nil {
+		return nil
+	}
+	for _, item := range g.transports.items {
+		if item.provider == provider {
+			return item
+		}
+	}
+	return nil
 }
 
 // anonymousBackoffFromConfig converts the configured hours into the breaker's

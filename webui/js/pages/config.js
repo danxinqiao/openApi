@@ -1,5 +1,6 @@
 // Page: 配置中心 — masked config editing with validation, hot reload and reveal.
 import { api, hasSession } from "../api.js";
+import { refreshMonitor } from "../data.js";
 import * as store from "../store.js";
 import { t, onChange } from "../i18n.js";
 import { $, $$, bindTabs, el, openDialog, toast } from "../ui.js";
@@ -99,6 +100,16 @@ function fillConfig(value) {
   $("#c-warp-pool").value = warp.pool_size || 2;
   $("#c-warp-stack").value = warp.stack || "ipv6";
   $("#c-warp-source").value = warp.source_ipv6 || "";
+  const mihomo = value.mihomo || {};
+  $("#c-mihomo-enabled").checked = !!mihomo.enabled;
+  $("#c-mihomo-tunnels").value = mihomo.tunnels || 10;
+  $("#c-mihomo-front-links").value = [mihomo.subscription_url, ...(mihomo.front_proxies || [])]
+    .filter(Boolean)
+    .join("\n");
+  $("#c-mihomo-chain-enabled").checked = !!mihomo.chain_enabled;
+  $("#c-mihomo-chain-links").value = [mihomo.chain_subscription_url, ...(mihomo.chain_proxies || [])]
+    .filter(Boolean)
+    .join("\n");
   $("#c-proxyfile").value = value.proxyfile;
   $("#c-up-zen").value = value.upstream.zen;
   $("#c-up-go").value = value.upstream.go;
@@ -131,6 +142,203 @@ function fillConfig(value) {
   ["server_keys", "zen_keys", "go_keys"].forEach(renderChips);
   fillProxies(value.proxies || []);
   renderRestartNotice(value);
+  renderMihomoStatus();
+  renderMihomoRegions();
+}
+
+// The front and chain boxes both mix a subscription with hand-written proxies.
+// socks5 links are always proxies; an http(s) link is a proxy when it carries
+// credentials or an explicit port, and a subscription when it has a path, a
+// query, or a bare host. One entry per line: a link may carry a comma, so only
+// newlines separate entries. A line starting with # or // is parked, not used.
+function parseLinks(raw) {
+  const items = String(raw || "")
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const proxies = [];
+  const subscriptions = [];
+  let entries = 0;
+  for (const item of items) {
+    if (/^(#|\/\/)/.test(item)) {
+      proxies.push(item);
+      continue;
+    }
+    entries++;
+    if (/^socks5h?:\/\//i.test(item)) {
+      proxies.push(item);
+      continue;
+    }
+    let parsed;
+    try {
+      parsed = new URL(item);
+    } catch {
+      proxies.push(item);
+      continue;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      proxies.push(item);
+      continue;
+    }
+    if (parsed.username || parsed.password) {
+      proxies.push(item);
+      continue;
+    }
+    if (parsed.pathname.replace(/\/+$/, "") !== "" || parsed.search !== "") {
+      subscriptions.push(item);
+      continue;
+    }
+    if (parsed.port) {
+      proxies.push(item);
+      continue;
+    }
+    subscriptions.push(item);
+  }
+  if (subscriptions.length > 1) {
+    throw new Error(
+      t("每处只支持一个订阅链接，请只保留一个（其余填 socks5/http 代理）", "error.links.oneSubscription"),
+    );
+  }
+  return { subscription: subscriptions[0] || "", proxies, entries };
+}
+
+// renderMihomoStatus turns the monitor snapshot into one line about the tunnel
+// process and the request pool, so an operator sees whether it is up without
+// opening the logs.
+function renderMihomoStatus() {
+  const host = $("#c-mihomo-runtime-status");
+  if (!host) return;
+  const mihomo = store.get("monitor")?.resources?.mihomo;
+  const enabled = !!store.get("config")?.mihomo?.enabled;
+  if (!mihomo && !enabled) {
+    host.textContent = t("未配置 mihomo 隧道。", "config.mihomo.runtime.none");
+    return;
+  }
+  const runtime = mihomo?.runtime || {};
+  let state;
+  if (runtime.running) {
+    state = t(`运行中（PID ${runtime.pid || "?"}）`, "config.mihomo.runtime.running", runtime.pid || "?");
+  } else if (runtime.stopped) {
+    state = t("已停止", "config.mihomo.runtime.stopped");
+  } else {
+    state = t("正在启动…", "config.mihomo.runtime.starting");
+  }
+  const parts = [state];
+  if (runtime.restarts) parts.push(t(`自动恢复 ${runtime.restarts} 次`, "config.mihomo.runtime.restarts", runtime.restarts));
+  if (runtime.degraded) parts.push(t("已降级为 DIRECT", "config.mihomo.runtime.degraded"));
+  if (mihomo?.request_want) parts.push(`${mihomo.request_pool || 0}/${mihomo.request_want}`);
+  if (mihomo?.subscription?.nodes) {
+    parts.push(`${t("节点", "config.mihomo.regions.nodes")} ${mihomo.subscription.nodes} · ${t("存活", "config.mihomo.regions.alive")} ${mihomo.subscription.alive || 0}`);
+  }
+  host.textContent = parts.join(" · ");
+}
+
+// renderMihomoRegions shows the front-node pool under the tunnel controls: how
+// many nodes each region has, how many answered the last probe, and how many
+// tunnels the allocator gave it.
+function renderMihomoRegions() {
+  const host = $("#c-mihomo-regions");
+  if (!host) return;
+  const regions = (store.get("monitor")?.resources?.mihomo?.regions || []).slice();
+  host.replaceChildren();
+  if (!regions.length) {
+    host.append(
+      el("p", {
+        class: "section-caption",
+        text: t("暂无统计，保存并等隧道启动后显示。", "config.mihomo.regions.empty"),
+      }),
+    );
+    return;
+  }
+  regions.sort((a, b) => b.nodes - a.nodes || a.code.localeCompare(b.code));
+  const rows = regions.filter((region) => region.code !== "MIX");
+  const mixed = regions.find((region) => region.code === "MIX");
+  const totalNodes = rows.reduce((sum, region) => sum + region.nodes, 0);
+  const totalAlive = rows.reduce((sum, region) => sum + region.alive, 0);
+  const totalTunnels = regions.reduce((sum, region) => sum + region.tunnels, 0);
+  const rate = totalNodes ? Math.round((totalAlive * 100) / totalNodes) : 0;
+  const mixedNote = mixed
+    ? `；混合桶合并 ${mixed.members} 个地区，${mixed.nodes} 个节点（存活 ${mixed.alive}）`
+    : "";
+  host.append(
+    el("p", {
+      class: "section-caption",
+      text: t(
+        `共 ${totalNodes} 个节点、存活 ${totalAlive} 个（${rate}%）、${totalTunnels} 条隧道，覆盖 ${rows.length} 个地区${mixedNote}。`,
+        "config.mihomo.regions.total",
+        totalNodes,
+        totalAlive,
+        rate,
+        totalTunnels,
+        rows.length,
+      ),
+    }),
+  );
+  const table = el("table", { class: "table" });
+  table.append(
+    el("thead", {}, [
+      el("tr", {}, [
+        el("th", { text: t("地区", "config.mihomo.regions.region") }),
+        el("th", { text: t("节点", "config.mihomo.regions.nodes") }),
+        el("th", { text: t("存活", "config.mihomo.regions.alive") }),
+        el("th", { text: t("隧道", "config.mihomo.regions.tunnels") }),
+      ]),
+    ]),
+  );
+  const body = el("tbody");
+  rows.forEach((region) => {
+    const aliveClass = region.alive === 0 ? "bad" : region.alive < region.nodes ? "warn" : "ok";
+    const label = region.members
+      ? t(`${region.label}（${region.members} 个地区合并）`, "config.mihomo.regions.mixed", region.label, region.members)
+      : region.label || region.code;
+    body.append(
+      el("tr", {}, [
+        el("td", { text: label }),
+        el("td", { text: String(region.nodes) }),
+        el("td", { class: `status ${aliveClass}`, text: String(region.alive) }),
+        el("td", { text: String(region.tunnels) }),
+      ]),
+    );
+  });
+  table.append(body);
+  host.append(table);
+}
+
+// refreshSubscription saves the link first (the gateway only refreshes a stored
+// subscription), then asks for an immediate download and provider reload.
+async function refreshSubscription() {
+  const button = $("#c-mihomo-sub-refresh");
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = t("更新中…", "config.mihomo.sub.refreshing");
+  try {
+    await save(new Event("submit"));
+    await api("/api/mihomo/subscription/refresh", { method: "POST", body: "{}" });
+    await refreshMonitor();
+    renderMihomoStatus();
+    renderMihomoRegions();
+    toast(t("订阅已更新", "toast.mihomo.subscribed"));
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+}
+
+async function mihomoAction(action) {
+  const buttons = ["#c-mihomo-start", "#c-mihomo-restart", "#c-mihomo-stop"].map((id) => $(id));
+  buttons.forEach((button) => (button.disabled = true));
+  try {
+    await api(`/api/mihomo/${action}`, { method: "POST", body: "{}" });
+    await refreshMonitor();
+    renderMihomoStatus();
+    toast(t("操作已完成", `toast.mihomo.${action}`));
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    buttons.forEach((button) => (button.disabled = false));
+  }
 }
 
 function lockConfig(value) {
@@ -171,6 +379,21 @@ async function save(event) {
         stack: $("#c-warp-stack").value,
         source_ipv6: $("#c-warp-source").value.trim(),
       },
+      mihomo: (() => {
+        const front = parseLinks($("#c-mihomo-front-links").value);
+        const chain = parseLinks($("#c-mihomo-chain-links").value);
+        return {
+          enabled: $("#c-mihomo-enabled").checked,
+          tunnels: numberValue("#c-mihomo-tunnels"),
+          subscription_url: front.subscription,
+          proxies: front.proxies,
+          chain: {
+            enabled: $("#c-mihomo-chain-enabled").checked && (chain.subscription !== "" || chain.entries > 0),
+            subscription_url: chain.subscription,
+            proxies: chain.proxies,
+          },
+        };
+      })(),
       proxies: secretInputs("proxies"),
       proxyfile: $("#c-proxyfile").value,
       prefer: $("#c-prefer").value,
@@ -353,14 +576,31 @@ export default {
   },
   init() {
     store.on("config", fillConfig);
+    store.on("monitor", renderMihomoStatus);
+    store.on("monitor", renderMihomoRegions);
     initProxies();
     bindTabs($("#page-config"), (id) => { if (id !== "proxies") stopChecks(); });
     $("#config-form").addEventListener("submit", save);
     $("#reload-config").addEventListener("click", reload);
     $("#reveal").addEventListener("click", reveal);
+    $("#c-mihomo-sub-refresh").addEventListener("click", refreshSubscription);
+    $("#c-mihomo-start").addEventListener("click", () => mihomoAction("start"));
+    $("#c-mihomo-restart").addEventListener("click", () => mihomoAction("restart"));
+    $("#c-mihomo-stop").addEventListener("click", () => mihomoAction("stop"));
+    // Pasting a first hop is the operator asking for it: with the switch left off
+    // the save stored the link while every tunnel still dialled direct, which
+    // reads as "the box does not work".
+    $("#c-mihomo-chain-links").addEventListener("input", (event) => {
+      const typed = String(event.target.value)
+        .split(/\r?\n/)
+        .some((line) => line.trim() !== "" && !/^(#|\/\/)/.test(line.trim()));
+      if (typed) $("#c-mihomo-chain-enabled").checked = true;
+    });
     onChange(() => {
       const value = store.get("config");
       if (value) renderRestartNotice(value);
+      renderMihomoStatus();
+      renderMihomoRegions();
       // Update chip tooltips in place so pending unsaved chip removals survive a language switch.
       $$(".chips .chip > button").forEach((button) => (button.title = t("移除", "common.remove")));
       $$(".chip-toggle").forEach((node) => {

@@ -1,0 +1,59 @@
+name: Build mihomo container image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile.mihomo"
+      - "deploy/runtime-config-mihomo.json"
+      - "internal/mihomo/**"
+      - "internal/gateway/**"
+      - "internal/config/**"
+      - "cmd/**"
+      - "webui/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/container-mihomo.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    name: Build gateway + mihomo image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Lowercase image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.mihomo
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:mihomo
+            ${{ steps.image.outputs.name }}:mihomo-${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=mihomo
+          cache-to: type=gha,mode=max,scope=mihomo
