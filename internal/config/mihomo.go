@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,13 @@ const (
 	DefaultMihomoTunnels = 10
 	// MaxMihomoTunnels caps the derived providers, listeners and accounts.
 	MaxMihomoTunnels = 32
+	// DefaultMihomoStandbyMultiplier keeps half as many warm standbys as
+	// request slots, rounded up: five request slots run eight tunnels.
+	DefaultMihomoStandbyMultiplier = 1.5
+	// MaxMihomoStandbyMultiplier bounds the ratio. One keeps only the request
+	// pool (lowest memory), 1.5 keeps half the pool as standbys, three keeps
+	// two standbys per request slot.
+	MaxMihomoStandbyMultiplier = 4.0
 	// DefaultMihomoController is the loopback address mihomo listens on; the
 	// gateway derives it, the operator never types it.
 	DefaultMihomoController = "127.0.0.1:19100"
@@ -133,6 +141,10 @@ type MihomoConfig struct {
 	Enabled bool `json:"enabled"`
 	// Tunnels is the number of WARP tunnels, 1 to 32.
 	Tunnels int `json:"tunnels,omitempty"`
+	// StandbyMultiplier is the total pool divided by the request pool. One
+	// disables warm standbys and is the low-memory setting; 1.5 keeps
+	// ceil(request/2) standbys; three keeps two standbys per request slot.
+	StandbyMultiplier float64 `json:"standby_multiplier,omitempty"`
 	// SubscriptionURL is the single optional front-node subscription.
 	SubscriptionURL string `json:"subscription_url,omitempty"`
 	// Proxies are the hand-written front nodes, one URL per entry: socks5 or
@@ -146,6 +158,10 @@ type MihomoConfig struct {
 	DataDir string `json:"data_dir,omitempty"`
 	// Binary overrides mihomo discovery.
 	Binary string `json:"binary,omitempty"`
+	// MemoryLimitMB sets the mihomo child's GOMEMLIMIT in MiB. Zero inherits
+	// the gateway environment, which is useful when the container limit is not
+	// known at config time.
+	MemoryLimitMB int `json:"memory_limit_mb,omitempty"`
 	// ListenerBasePort is a hidden override for the derived tunnel ports.
 	ListenerBasePort int    `json:"listener_base_port,omitempty"`
 	Secret           string `json:"secret,omitempty"`
@@ -389,14 +405,31 @@ func (m MihomoConfig) TunnelCount() int {
 	return m.Tunnels
 }
 
-// PoolCount is how many tunnels actually run for the chosen TunnelCount: three
-// times the request pool. One third carries traffic, two thirds wait as warm
-// standbys with their own device, listener and front node, so a tunnel that a
-// rate limit retires is covered by a standby that is already answering instead
-// of by a registration the client would have to wait for.
+// PoolMultiplier is the effective total-pool-to-request-pool ratio.
+func (m MihomoConfig) PoolMultiplier() float64 {
+	n := m.StandbyMultiplier
+	if n <= 0 {
+		return DefaultMihomoStandbyMultiplier
+	}
+	if n < 1 {
+		return 1
+	}
+	if n > MaxMihomoStandbyMultiplier {
+		return MaxMihomoStandbyMultiplier
+	}
+	return n
+}
+
+// PoolCount is how many tunnels actually run for the chosen TunnelCount. With
+// the default multiplier of 1.5, half as many standbys as request slots wait
+// with their own device, listener and front node, so a tunnel that a rate limit
+// retires is covered by a standby that is already answering instead of by a
+// registration the client would have to wait for. Setting standby_multiplier to
+// one keeps only the request pool, which removes the standby devices, listeners
+// and front nodes at the cost of a slower replacement after a failure.
 func (m MihomoConfig) PoolCount() int {
 	base := m.TunnelCount()
-	pool := base * 3
+	pool := int(math.Ceil(float64(base) * m.PoolMultiplier()))
 	if pool > MaxMihomoTunnels {
 		pool = MaxMihomoTunnels
 	}
@@ -474,6 +507,12 @@ func (m *MihomoConfig) Normalize(path string) error {
 	m.Controller = controller
 	if m.Tunnels < 0 || m.Tunnels > MaxMihomoTunnels {
 		return fmt.Errorf("mihomo.tunnels must be between 1 and %d", MaxMihomoTunnels)
+	}
+	if m.StandbyMultiplier != 0 && (m.StandbyMultiplier < 1 || m.StandbyMultiplier > MaxMihomoStandbyMultiplier) {
+		return fmt.Errorf("mihomo.standby_multiplier must be 0 (default) or between 1 and %v", MaxMihomoStandbyMultiplier)
+	}
+	if m.MemoryLimitMB < 0 || m.MemoryLimitMB > 4096 {
+		return errors.New("mihomo.memory_limit_mb must be between 0 and 4096")
 	}
 	if m.ListenerBasePort <= 0 {
 		m.ListenerBasePort = DefaultMihomoListenerBasePort

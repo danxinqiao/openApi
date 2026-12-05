@@ -1,6 +1,8 @@
 {
   // NCODE deployment with a supervised mihomo tunnel pool.
-  // Requires 1 vCPU / 1 GiB: the gateway and mihomo share the machine.
+  // Sized for 1 vCPU / 256 MiB (0.25 GiB): the gateway and mihomo share the
+  // machine, so both heap targets and the tunnel count are kept small. Use
+  // 512 MiB when a larger pool or a large front subscription is wanted.
   "listen": "0.0.0.0:8080",
   "server_keys": ["sk-o2a-PU1kN7vh2yZfZyEVR9N55stLu26vaSuhWcH1Mhrd"],
   "zen_keys": [],
@@ -18,9 +20,13 @@
   "proxyfile": "",
   "mihomo": {
     "enabled": true,
-    // Request pool size. The supervisor runs three times this many tunnels
-    // (the rest are warm standbys), so 2 means six mihomo listeners.
-    "tunnels": 2,
+    // Request pool size. standby_multiplier=1.5 keeps half as many warm
+    // standbys as request slots, rounded up: five active slots run eight
+    // tunnels. Set it to 1 to remove standbys (lowest memory), or 3 to keep
+    // two standbys per request slot.
+    "tunnels": 5,
+    "standby_multiplier": 1.5,
+    "memory_limit_mb": 96,
     "subscription_url": "",
     "controller": "127.0.0.1:19100",
     "data_dir": "/data/mihomo",

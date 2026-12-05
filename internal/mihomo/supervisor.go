@@ -230,6 +230,10 @@ type Options struct {
 	// but never receives load balancing, so the request pool always stays at
 	// the configured size. Zero means every tunnel serves requests.
 	RequestCount int
+	// MemoryLimitMB, when positive, sets the mihomo child's GOMEMLIMIT in MiB
+	// instead of letting it inherit the gateway's value. The gateway and mihomo
+	// share one cgroup, so each process needs its own heap target.
+	MemoryLimitMB int
 	// SessionTestURL is where a retired tunnel is tested before it is rebuilt.
 	// It has to be the upstream the free tier rate limits by exit address, not a
 	// trace endpoint: only that answer can tell a 429 from a working exit.
@@ -3451,6 +3455,25 @@ func (s *Supervisor) binaryPath() (string, error) {
 	return "", errors.New("mihomo binary not found: install mihomo or set mihomo.binary / MIHOMO_BIN")
 }
 
+// childEnv returns the parent environment with GOMEMLIMIT replaced when a
+// per-child heap target is configured. exec passes duplicate names through and
+// the child's lookup keeps the first match, so the inherited value is filtered
+// instead of appending a second one.
+func childEnv(memoryLimitMB int) []string {
+	env := os.Environ()
+	if memoryLimitMB <= 0 {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, item := range env {
+		if key, _, ok := strings.Cut(item, "="); ok && strings.EqualFold(key, "GOMEMLIMIT") {
+			continue
+		}
+		out = append(out, item)
+	}
+	return append(out, fmt.Sprintf("GOMEMLIMIT=%dMiB", memoryLimitMB))
+}
+
 // spawn starts mihomo with the generated config and captures its log. The
 // waiter tells the watchdog when the child dies on its own: it compares the
 // process it started against the current one, so an intentional stop (which
@@ -3465,6 +3488,7 @@ func (s *Supervisor) spawn(binary string) error {
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = processAttr()
+	cmd.Env = childEnv(s.opts.MemoryLimitMB)
 	s.mu.Lock()
 	s.cmd = cmd
 	s.mu.Unlock()

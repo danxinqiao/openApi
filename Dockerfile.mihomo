@@ -62,9 +62,11 @@ COPY --from=builder /out/opencode2api /usr/local/bin/opencode2api
 COPY --chown=65532:65532 deploy/runtime-config-mihomo.json /data/config.json
 
 # One vCPU is the target: the Go runtime and mihomo share it, so the gateway
-# must not spawn a scheduler thread per core. Raise GOMEMLIMIT with the plan.
+# must not spawn a scheduler thread per core. The image is sized for a 256 MiB
+# (0.25 GiB) container: the gateway keeps 96 MiB and the child is capped again
+# by mihomo.memory_limit_mb. Raise both values together with the plan.
 ENV GOMAXPROCS=1 \
-    GOMEMLIMIT=700MiB \
+    GOMEMLIMIT=96MiB \
     MIHOMO_BIN=/usr/local/bin/mihomo
 
 WORKDIR /data

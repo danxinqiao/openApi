@@ -37,10 +37,11 @@ COPY --from=builder --chown=65532:65532 /out/data/ /data/
 # the process can start on platforms where only a port is exposed.
 COPY --chown=65532:65532 deploy/runtime-config.json /data/config.json
 
-# Keep the Go runtime small on a 0.5 CPU / 0.5 GiB VPS. Raise GOMEMLIMIT if the
-# container gets more memory, or lower it when a hard cgroup limit is smaller.
+# Keep the Go runtime small on a 0.5 CPU / 0.25 GiB container. Raise GOMEMLIMIT
+# if the container gets more memory, or lower it when a hard cgroup limit is
+# smaller.
 ENV GOMAXPROCS=1 \
-    GOMEMLIMIT=300MiB
+    GOMEMLIMIT=96MiB
 
 USER 65532:65532
 EXPOSE 8080

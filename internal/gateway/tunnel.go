@@ -421,6 +421,7 @@ func (g *Gateway) StartMihomoTunnels(ctx context.Context) {
 		Secret:                g.cfg.Mihomo.Secret,
 		TunnelCount:           g.cfg.Mihomo.PoolCount(),
 		RequestCount:          g.cfg.Mihomo.TunnelCount(),
+		MemoryLimitMB:         g.cfg.Mihomo.MemoryLimitMB,
 		SubscriptionURL:       g.cfg.Mihomo.SubscriptionURL,
 		SubscriptionProxy:     g.cfg.Mihomo.SubscriptionProxy,
 		ChainSubscriptionURL:  g.cfg.Mihomo.ChainDialer(),

@@ -15,7 +15,7 @@ services:
       - no-new-privileges:true
     environment:
       GOMAXPROCS: "1"
-      GOMEMLIMIT: "300MiB"
+      GOMEMLIMIT: "96MiB"
     ports:
       - "8080:8080"
     tmpfs:

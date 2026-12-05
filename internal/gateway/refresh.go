@@ -139,10 +139,11 @@ func (g *Gateway) StartProxyHealthChecks(ctx context.Context) {
 
 // preflightTunnelExits verifies every tunnel against the origin before traffic
 // is routed through it, so the first request uses an exit that already answered
-// instead of discovering a dead one per request. Two passes are made because a
-// fresh MASQUE session can lose its first handshake; a tunnel that fails both
-// stays marked unhealthy until the scheduled recheck or a real request restores
-// it.
+// instead of discovering a dead one per request. A fresh MASQUE session can
+// lose its first handshake, and a cold pool binds its listeners while this runs,
+// so a few passes are made before a tunnel is marked unhealthy. A tunnel that
+// fails every pass stays unhealthy until the scheduled recheck or a real
+// request restores it.
 func (g *Gateway) preflightTunnelExits(ctx context.Context) {
 	if g == nil || g.transports == nil {
 		return
@@ -153,7 +154,8 @@ func (g *Gateway) preflightTunnelExits(ctx context.Context) {
 	// apart from a broken front node. Waiting for its first round costs no extra
 	// probe and keeps the origin check from retiring nodes for a dead exit.
 	g.awaitFirstEgress(ctx, 30*time.Second)
-	for pass := 1; pass <= 2; pass++ {
+	const passes = 5
+	for pass := 1; pass <= passes; pass++ {
 		results := g.transports.ProbeAll(checkCtx, proxyHealthCheckURL, proxyHealthCheckTimeout)
 		if len(results) == 0 {
 			return
